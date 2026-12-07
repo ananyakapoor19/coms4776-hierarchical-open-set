@@ -1,8 +1,7 @@
 # Hierarchical transfer learning for open-set image classification
 
-This repository contains the COMS 4776 project handout, team proposal, and
-preliminary data splitting and evaluation code. The code uses Python 3.10+
-and the standard library.
+This repository contains preliminary data splitting and evaluation code for
+the COMS 4776 project. The code uses Python 3.10+ and the standard library.
 
 ## Generate splits
 
