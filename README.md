@@ -10,7 +10,6 @@ src/            # training, scoring, calibration scripts
 results/        # tracked metrics by model
   linear_probe/
   v1/
-  v2/
 runs/           # local checkpoints and predictions (gitignored)
 notebooks/      # exploratory notebooks
 docs/           # local PDFs (gitignored)
@@ -62,14 +61,26 @@ Predictions are JSONL. First line is `{"labels": ...}` matching `labels.json`. T
 python src/data_eval.py score data/splits/main path/to/preds.jsonl --split val
 ```
 
-## Training
+## Training (Models 1–2)
 
-Run from the repo root:
+Stage 1 uses RandAugment, horizontal flips, Mixup/CutMix (same λ for super and sub), label-smoothed CE, and AdamW weight decay. Mixup/CutMix are disabled for the last `--mixup-off-epochs` epochs.
 
 ```sh
-python src/train_linear_probe.py --epochs 20
-python src/tune_tau.py --checkpoint runs/linear_probe/linear_probe.pt
-python src/train_v1.py --epochs 20
-python src/calibrate.py --checkpoint runs/v1/no_hier/v1.pt --output-dir runs/v1/no_hier/calibrated
-python src/train_v2.py --epochs 20
+python src/train_linear_probe.py --epochs 20 --output-dir runs/linear_probe_e20 --tau 0.05
+python src/tune_tau.py --checkpoint runs/linear_probe_e20/linear_probe.pt --output-dir runs/linear_probe_e20
+
+python src/train_v1.py --epochs 20 --output-dir runs/v1_e20 --tau 0.05
+# Mixup off ablation (optional):
+python src/train_v1.py --epochs 20 --output-dir runs/v1_e20_nomix --variants hier --mixup 0 --cutmix 0
+```
+
+## Calibration (Stage 2)
+
+Fits energy-only and energy+PCA residual novel logits (proposal ablation), with hierarchy coupling by default:
+
+```sh
+python src/calibrate.py \
+  --checkpoint runs/v1_e20/hier/v1.pt \
+  --output-dir runs/v1_e20/hier/calibrated \
+  --score-mode energy energy_pca
 ```

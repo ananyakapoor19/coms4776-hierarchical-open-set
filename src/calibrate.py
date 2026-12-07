@@ -1,10 +1,9 @@
-"""Stage 2 open-set calibration: energy + PCA residual novel logit."""
+"""Stage 2 open-set calibration: energy and optional PCA residual novel logit."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -70,7 +69,6 @@ def collect_outputs(model, loader, device):
 def fit_pca(features: torch.Tensor, n_components: int) -> tuple[torch.Tensor, torch.Tensor]:
     mean = features.mean(dim=0)
     centered = features - mean
-    # economy SVD; take top components
     _, _, vh = torch.linalg.svd(centered, full_matrices=False)
     components = vh[:n_components]
     return mean, components
@@ -88,21 +86,27 @@ def energy_score(logits: torch.Tensor) -> torch.Tensor:
 
 
 class NovelCalibrator(nn.Module):
-    """novel_logit = w_e * energy + w_r * residual + bias; temperature on seen logits."""
+    """novel_logit = w_e * energy (+ w_r * residual) + bias; temperature on seen logits."""
 
-    def __init__(self):
+    def __init__(self, use_residual: bool = True):
         super().__init__()
+        self.use_residual = use_residual
         self.w_e = nn.Parameter(torch.tensor(1.0))
-        self.w_r = nn.Parameter(torch.tensor(1.0))
+        self.w_r = nn.Parameter(torch.tensor(1.0 if use_residual else 0.0))
         self.bias = nn.Parameter(torch.tensor(0.0))
         self.log_temp = nn.Parameter(torch.tensor(0.0))
+        if not use_residual:
+            self.w_r.requires_grad_(False)
 
     @property
     def temperature(self) -> torch.Tensor:
         return self.log_temp.exp().clamp(min=0.05, max=20.0)
 
     def novel_logit(self, energy: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        return self.w_e * energy + self.w_r * residual + self.bias
+        out = self.w_e * energy + self.bias
+        if self.use_residual:
+            out = out + self.w_r * residual
+        return out
 
     def probs(self, logits: torch.Tensor, energy: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         novel = self.novel_logit(energy, residual).unsqueeze(-1)
@@ -119,11 +123,12 @@ def fit_calibrator(
     energy: torch.Tensor,
     residual: torch.Tensor,
     targets: torch.Tensor,
+    *,
+    use_residual: bool,
     steps: int = 400,
     lr: float = 0.05,
 ) -> NovelCalibrator:
-    calibrator = NovelCalibrator()
-    # standardize residual for stable optimization
+    calibrator = NovelCalibrator(use_residual=use_residual)
     res_mean = residual.mean()
     res_std = residual.std().clamp_min(1e-6)
     residual_n = (residual - res_mean) / res_std
@@ -131,7 +136,10 @@ def fit_calibrator(
     energy_std = energy.std().clamp_min(1e-6)
     energy_n = (energy - energy_mean) / energy_std
 
-    opt = torch.optim.Adam(calibrator.parameters(), lr=lr)
+    opt = torch.optim.Adam(
+        [p for p in calibrator.parameters() if p.requires_grad],
+        lr=lr,
+    )
     for _ in range(steps):
         opt.zero_grad(set_to_none=True)
         probs = calibrator.probs(logits, energy_n, residual_n)
@@ -192,20 +200,16 @@ def write_preds(
 
 def load_model(checkpoint: Path, device: torch.device):
     ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    n_super = len(ckpt["super_seen"])
+    n_sub = len(ckpt["sub_seen"])
+
     backbone, _, preprocess = open_clip.create_model_and_transforms(
         ckpt["model"], pretrained=ckpt["pretrained"]
     )
     backbone = backbone.to(device)
     feature_dim = backbone.visual.output_dim
-    n_super = len(ckpt["super_seen"])
-    n_sub = len(ckpt["sub_seen"])
 
-    if "super_head" in ckpt and "state_dict" not in ckpt:
-        model = LinearProbe(backbone, feature_dim, n_super, n_sub).to(device)
-        model.super_head.load_state_dict(ckpt["super_head"])
-        model.sub_head.load_state_dict(ckpt["sub_head"])
-        kind = "linear_probe"
-    elif "state_dict" in ckpt:
+    if "state_dict" in ckpt:
         model = HierarchicalAdapters(
             backbone,
             feature_dim,
@@ -215,6 +219,11 @@ def load_model(checkpoint: Path, device: torch.device):
         ).to(device)
         model.load_state_dict(ckpt["state_dict"], strict=False)
         kind = "v1"
+    elif "super_head" in ckpt:
+        model = LinearProbe(backbone, feature_dim, n_super, n_sub).to(device)
+        model.super_head.load_state_dict(ckpt["super_head"])
+        model.sub_head.load_state_dict(ckpt["sub_head"])
+        kind = "linear_probe"
     else:
         raise ValueError(f"Unrecognized checkpoint format: {checkpoint}")
     return model, preprocess, ckpt, kind
@@ -229,6 +238,13 @@ def main():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--pca-dim", type=int, default=64)
     parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument(
+        "--score-mode",
+        nargs="+",
+        default=["energy", "energy_pca"],
+        choices=["energy", "energy_pca"],
+        help="Ablation: energy alone vs energy + PCA residual",
+    )
     parser.add_argument("--no-hierarchy-couple", action="store_true")
     args = parser.parse_args()
 
@@ -240,33 +256,20 @@ def main():
     super_to_idx = {name: i for i, name in enumerate(super_seen)}
     sub_to_idx = {name: i for i, name in enumerate(sub_seen)}
 
+    def make_loader(rows: list[dict]) -> DataLoader:
+        dataset = SplitDataset(rows, args.image_root, preprocess, super_to_idx, sub_to_idx)
+        return DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+
     def loader_for(split: str) -> tuple[DataLoader, list[dict]]:
         rows = load_split_rows(args.splits_dir / "splits.csv", split)
-        loader = DataLoader(
-            SplitDataset(
-                mapped_rows(rows, super_seen, sub_seen),
-                args.image_root,
-                preprocess,
-                super_to_idx,
-                sub_to_idx,
-            ),
-            batch_size=args.batch_size,
-            shuffle=False,
-            num_workers=0,
-        )
-        return loader, rows
+        return make_loader(mapped_rows(rows, super_seen, sub_seen)), rows
 
     fit_rows_raw = [
         row
         for row in load_split_rows(args.splits_dir / "splits.csv", "fit")
         if row["super_label"] != "novel" and row["sub_label"] != "novel"
     ]
-    fit_loader = DataLoader(
-        SplitDataset(fit_rows_raw, args.image_root, preprocess, super_to_idx, sub_to_idx),
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=0,
-    )
+    fit_loader = make_loader(fit_rows_raw)
     fit_out = collect_outputs(model, fit_loader, device)
     mean, components = fit_pca(fit_out["features"], min(args.pca_dim, fit_out["features"].size(1)))
 
@@ -281,70 +284,105 @@ def main():
     cal_e_sub = energy_score(cal_out["sub_logits"])
     val_e_super = energy_score(val_out["super_logits"])
     val_e_sub = energy_score(val_out["sub_logits"])
-
     super_targets = true_indices(cal_rows, labels["super"], "super_label")
     sub_targets = true_indices(cal_rows, labels["sub"], "sub_label")
 
-    print(f"fitting calibrators for {kind} ...")
-    super_cal = fit_calibrator(
-        cal_out["super_logits"], cal_e_super, cal_res, super_targets, steps=args.steps
-    )
-    sub_cal = fit_calibrator(
-        cal_out["sub_logits"], cal_e_sub, cal_res, sub_targets, steps=args.steps
-    )
-
-    def predict(out, e_super, e_sub, res):
-        super_probs = apply_calibrator(super_cal, out["super_logits"], e_super, res)
-        sub_probs = apply_calibrator(sub_cal, out["sub_logits"], e_sub, res)
-        if not args.no_hierarchy_couple:
-            sub_probs = couple_hierarchy(super_probs, sub_probs)
-        return super_probs, sub_probs
-
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    cal_super, cal_sub = predict(cal_out, cal_e_super, cal_e_sub, cal_res)
-    val_super, val_sub = predict(val_out, val_e_super, val_e_sub, val_res)
+    ablation = {}
 
-    cal_pred = args.output_dir / "predictions_cal_calibrated.jsonl"
-    val_pred = args.output_dir / "predictions_val_calibrated.jsonl"
-    write_preds(cal_pred, labels, cal_out["image_path"], cal_super, cal_sub)
-    write_preds(val_pred, labels, val_out["image_path"], val_super, val_sub)
+    for score_mode in args.score_mode:
+        use_residual = score_mode == "energy_pca"
+        mode_dir = args.output_dir / score_mode
+        mode_dir.mkdir(parents=True, exist_ok=True)
 
-    cal_report = score_report(args.splits_dir, cal_pred, "cal")
-    val_report = score_report(args.splits_dir, val_pred, "val")
-    summary = {
-        "kind": kind,
-        "checkpoint": str(args.checkpoint),
-        "pca_dim": args.pca_dim,
-        "hierarchy_couple": not args.no_hierarchy_couple,
-        "super_temp": float(super_cal.temperature.detach()),
-        "sub_temp": float(sub_cal.temperature.detach()),
-        "cal": cal_report,
-        "val": val_report,
+        print(f"fitting {score_mode} calibrators for {kind} ...")
+        super_cal = fit_calibrator(
+            cal_out["super_logits"],
+            cal_e_super,
+            cal_res,
+            super_targets,
+            use_residual=use_residual,
+            steps=args.steps,
+        )
+        sub_cal = fit_calibrator(
+            cal_out["sub_logits"],
+            cal_e_sub,
+            cal_res,
+            sub_targets,
+            use_residual=use_residual,
+            steps=args.steps,
+        )
+
+        def predict(out, e_super, e_sub, res, super_cal=super_cal, sub_cal=sub_cal):
+            super_probs = apply_calibrator(super_cal, out["super_logits"], e_super, res)
+            sub_probs = apply_calibrator(sub_cal, out["sub_logits"], e_sub, res)
+            if not args.no_hierarchy_couple:
+                sub_probs = couple_hierarchy(super_probs, sub_probs)
+            return super_probs, sub_probs
+
+        cal_super, cal_sub = predict(cal_out, cal_e_super, cal_e_sub, cal_res)
+        val_super, val_sub = predict(val_out, val_e_super, val_e_sub, val_res)
+
+        cal_pred = mode_dir / "predictions_cal_calibrated.jsonl"
+        val_pred = mode_dir / "predictions_val_calibrated.jsonl"
+        write_preds(cal_pred, labels, cal_out["image_path"], cal_super, cal_sub)
+        write_preds(val_pred, labels, val_out["image_path"], val_super, val_sub)
+
+        summary = {
+            "kind": kind,
+            "checkpoint": str(args.checkpoint),
+            "score_mode": score_mode,
+            "pca_dim": args.pca_dim,
+            "hierarchy_couple": not args.no_hierarchy_couple,
+            "super_temp": float(super_cal.temperature.detach()),
+            "sub_temp": float(sub_cal.temperature.detach()),
+            "cal": score_report(args.splits_dir, cal_pred, "cal"),
+            "val": score_report(args.splits_dir, val_pred, "val"),
+        }
+        (mode_dir / "calibration_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        torch.save(
+            {
+                "score_mode": score_mode,
+                "mean": mean,
+                "components": components,
+                "super_cal": super_cal.state_dict(),
+                "sub_cal": sub_cal.state_dict(),
+                "use_residual": use_residual,
+                "super_buffers": {
+                    "res_mean": super_cal.res_mean,
+                    "res_std": super_cal.res_std,
+                    "energy_mean": super_cal.energy_mean,
+                    "energy_std": super_cal.energy_std,
+                },
+                "sub_buffers": {
+                    "res_mean": sub_cal.res_mean,
+                    "res_std": sub_cal.res_std,
+                    "energy_mean": sub_cal.energy_mean,
+                    "energy_std": sub_cal.energy_std,
+                },
+            },
+            mode_dir / "calibrator.pt",
+        )
+        ablation[score_mode] = summary
+        print(json.dumps(summary, indent=2))
+
+    # Keep backward-compatible top-level summary pointing at energy_pca if present.
+    preferred = "energy_pca" if "energy_pca" in ablation else next(iter(ablation))
+    preferred_summary = dict(ablation[preferred])
+    preferred_summary["ablation"] = {
+        name: {
+            "val_sub_ce": ablation[name]["val"]["sub"]["cross_entropy"],
+            "val_sub_seen": ablation[name]["val"]["sub"]["seen"]["accuracy"],
+            "val_sub_novel": ablation[name]["val"]["sub"]["novel"]["accuracy"],
+        }
+        for name in ablation
     }
-    (args.output_dir / "calibration_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    torch.save(
-        {
-            "mean": mean,
-            "components": components,
-            "super_cal": super_cal.state_dict(),
-            "sub_cal": sub_cal.state_dict(),
-            "super_buffers": {
-                "res_mean": super_cal.res_mean,
-                "res_std": super_cal.res_std,
-                "energy_mean": super_cal.energy_mean,
-                "energy_std": super_cal.energy_std,
-            },
-            "sub_buffers": {
-                "res_mean": sub_cal.res_mean,
-                "res_std": sub_cal.res_std,
-                "energy_mean": sub_cal.energy_mean,
-                "energy_std": sub_cal.energy_std,
-            },
-        },
-        args.output_dir / "calibrator.pt",
+    (args.output_dir / "calibration_summary.json").write_text(
+        json.dumps(preferred_summary, indent=2) + "\n"
     )
-    print(json.dumps(summary, indent=2))
+    (args.output_dir / "score_ablation.json").write_text(json.dumps(ablation, indent=2) + "\n")
     print(f"wrote {args.output_dir / 'calibration_summary.json'}")
+    print(f"wrote {args.output_dir / 'score_ablation.json'}")
 
 
 if __name__ == "__main__":

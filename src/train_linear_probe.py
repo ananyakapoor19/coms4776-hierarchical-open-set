@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 from pathlib import Path
 
 import open_clip
@@ -15,6 +14,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from augment import apply_mixup_cutmix, build_train_preprocess, mixed_ce
 from checkpointing import last_path, load_training_checkpoint, save_training_checkpoint
 from paths import IMAGE_ROOT, RUNS_DIR, SPLITS_MAIN
 
@@ -83,7 +83,18 @@ def seen_labels(labels: dict) -> tuple[list[str], list[str]]:
     return super_seen, sub_seen
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device):
+def train_one_epoch(
+    model,
+    loader,
+    criterion,
+    optimizer,
+    device,
+    *,
+    mixup_alpha: float,
+    cutmix_alpha: float,
+    mix_prob: float,
+    use_mix: bool,
+):
     model.train()
     model.backbone.eval()
     total_loss = 0.0
@@ -92,8 +103,23 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
         images = images.to(device)
         super_y = super_y.to(device)
         sub_y = sub_y.to(device)
-        super_logits, sub_logits, _ = model(images)
-        loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
+        if use_mix:
+            mixed = apply_mixup_cutmix(
+                images,
+                super_y,
+                sub_y,
+                mixup_alpha=mixup_alpha,
+                cutmix_alpha=cutmix_alpha,
+                mix_prob=mix_prob,
+            )
+            images = mixed.images
+            super_logits, sub_logits, _ = model(images)
+            loss = mixed_ce(
+                criterion, super_logits, mixed.super_a, mixed.super_b, mixed.lam
+            ) + mixed_ce(criterion, sub_logits, mixed.sub_a, mixed.sub_b, mixed.lam)
+        else:
+            super_logits, sub_logits, _ = model(images)
+            loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
@@ -144,6 +170,19 @@ def main():
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--label-smoothing", type=float, default=0.1)
+    parser.add_argument("--mixup", type=float, default=0.2, help="Mixup alpha; 0 disables")
+    parser.add_argument("--cutmix", type=float, default=1.0, help="CutMix alpha; 0 disables")
+    parser.add_argument("--mix-prob", type=float, default=0.5)
+    parser.add_argument(
+        "--mixup-off-epochs",
+        type=int,
+        default=3,
+        help="Disable Mixup/CutMix for the last N epochs",
+    )
+    parser.add_argument("--randaugment", type=int, default=9, help="0 disables RandAugment")
+    parser.add_argument("--no-hflip", action="store_true")
     parser.add_argument("--tau", type=float, default=0.5, help="Confidence threshold for novel")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--model", default="ViT-B-32")
@@ -167,22 +206,26 @@ def main():
     ]
     val_rows = load_split_rows(args.splits_dir / "splits.csv", "val")
 
-    backbone, _, preprocess = open_clip.create_model_and_transforms(
+    backbone, _, eval_preprocess = open_clip.create_model_and_transforms(
         args.model, pretrained=args.pretrained
     )
     backbone = backbone.to(device)
+    train_preprocess = build_train_preprocess(
+        eval_preprocess,
+        hflip=not args.no_hflip,
+        randaugment_magnitude=args.randaugment,
+    )
     feature_dim = backbone.visual.output_dim
     model = LinearProbe(backbone, feature_dim, len(super_seen), len(sub_seen)).to(device)
 
     super_to_idx = {name: i for i, name in enumerate(super_seen)}
     sub_to_idx = {name: i for i, name in enumerate(sub_seen)}
     train_loader = DataLoader(
-        SplitDataset(fit_rows, args.image_root, preprocess, super_to_idx, sub_to_idx),
+        SplitDataset(fit_rows, args.image_root, train_preprocess, super_to_idx, sub_to_idx),
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
     )
-    # Reuse index maps for val images that are novel: heads only see seen classes.
     val_loader = DataLoader(
         SplitDataset(
             [
@@ -194,7 +237,7 @@ def main():
                 for row in val_rows
             ],
             args.image_root,
-            preprocess,
+            eval_preprocess,
             super_to_idx,
             sub_to_idx,
         ),
@@ -203,10 +246,11 @@ def main():
         num_workers=args.num_workers,
     )
 
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     optimizer = torch.optim.AdamW(
         list(model.super_head.parameters()) + list(model.sub_head.parameters()),
         lr=args.lr,
+        weight_decay=args.weight_decay,
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -223,9 +267,20 @@ def main():
         print(f"resumed from {ckpt_path} at epoch {start_epoch}")
 
     for epoch in range(start_epoch, args.epochs + 1):
-        loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        history.append({"epoch": epoch, "train_loss": loss})
-        print(f"epoch {epoch}: train_loss={loss:.4f}")
+        use_mix = epoch <= args.epochs - args.mixup_off_epochs
+        loss = train_one_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            mixup_alpha=args.mixup,
+            cutmix_alpha=args.cutmix,
+            mix_prob=args.mix_prob,
+            use_mix=use_mix,
+        )
+        history.append({"epoch": epoch, "train_loss": loss, "mixup": use_mix})
+        print(f"epoch {epoch}: train_loss={loss:.4f} mixup={use_mix}")
         save_training_checkpoint(
             ckpt_path,
             {

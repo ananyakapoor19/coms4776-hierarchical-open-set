@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from augment import apply_mixup_cutmix, build_train_preprocess, mixed_ce
 from checkpointing import last_path, load_training_checkpoint, save_training_checkpoint
 from paths import DATA_EVAL, IMAGE_ROOT, RUNS_DIR, SPLITS_MAIN
 from train_linear_probe import (
@@ -124,21 +125,40 @@ def train_one_epoch(
     device,
     sub_to_super,
     lambda_hier: float,
+    *,
+    mixup_alpha: float,
+    cutmix_alpha: float,
+    mix_prob: float,
+    use_mix: bool,
 ):
     model.train()
     model.backbone.eval()
     total_loss = 0.0
     total = 0
+    sub_to_super = sub_to_super.to(device)
     for images, super_y, sub_y, _ in tqdm(loader, desc="train", leave=False):
         images = images.to(device)
         super_y = super_y.to(device)
         sub_y = sub_y.to(device)
-        super_logits, sub_logits, _ = model(images)
-        loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
-        if lambda_hier > 0:
-            loss = loss + lambda_hier * hierarchy_loss(
-                super_logits, sub_logits, sub_to_super.to(device)
+        if use_mix:
+            mixed = apply_mixup_cutmix(
+                images,
+                super_y,
+                sub_y,
+                mixup_alpha=mixup_alpha,
+                cutmix_alpha=cutmix_alpha,
+                mix_prob=mix_prob,
             )
+            images = mixed.images
+            super_logits, sub_logits, _ = model(images)
+            loss = mixed_ce(
+                criterion, super_logits, mixed.super_a, mixed.super_b, mixed.lam
+            ) + mixed_ce(criterion, sub_logits, mixed.sub_a, mixed.sub_b, mixed.lam)
+        else:
+            super_logits, sub_logits, _ = model(images)
+            loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
+        if lambda_hier > 0:
+            loss = loss + lambda_hier * hierarchy_loss(super_logits, sub_logits, sub_to_super)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
@@ -169,10 +189,15 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
     val_rows = load_split_rows(args.splits_dir / "splits.csv", "val")
     sub_to_super = build_sub_to_super(fit_rows, super_seen, sub_seen)
 
-    backbone, _, preprocess = open_clip.create_model_and_transforms(
+    backbone, _, eval_preprocess = open_clip.create_model_and_transforms(
         args.model, pretrained=args.pretrained
     )
     backbone = backbone.to(device)
+    train_preprocess = build_train_preprocess(
+        eval_preprocess,
+        hflip=not args.no_hflip,
+        randaugment_magnitude=args.randaugment,
+    )
     model = HierarchicalAdapters(
         backbone,
         backbone.visual.output_dim,
@@ -184,7 +209,7 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
     super_to_idx = {name: i for i, name in enumerate(super_seen)}
     sub_to_idx = {name: i for i, name in enumerate(sub_seen)}
     train_loader = DataLoader(
-        SplitDataset(fit_rows, args.image_root, preprocess, super_to_idx, sub_to_idx),
+        SplitDataset(fit_rows, args.image_root, train_preprocess, super_to_idx, sub_to_idx),
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
@@ -200,7 +225,7 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
                 for row in val_rows
             ],
             args.image_root,
-            preprocess,
+            eval_preprocess,
             super_to_idx,
             sub_to_idx,
         ),
@@ -209,8 +234,12 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
         num_workers=args.num_workers,
     )
 
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(trainable_params(model), lr=args.lr)
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    optimizer = torch.optim.AdamW(
+        trainable_params(model),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
     output_dir = args.output_dir / tag
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -226,11 +255,22 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
         print(f"[{tag}] resumed from {ckpt_path} at epoch {start_epoch}")
 
     for epoch in range(start_epoch, args.epochs + 1):
+        use_mix = epoch <= args.epochs - args.mixup_off_epochs
         loss = train_one_epoch(
-            model, train_loader, criterion, optimizer, device, sub_to_super, lambda_hier
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            sub_to_super,
+            lambda_hier,
+            mixup_alpha=args.mixup,
+            cutmix_alpha=args.cutmix,
+            mix_prob=args.mix_prob,
+            use_mix=use_mix,
         )
-        history.append({"epoch": epoch, "train_loss": loss})
-        print(f"[{tag}] epoch {epoch}: train_loss={loss:.4f}")
+        history.append({"epoch": epoch, "train_loss": loss, "mixup": use_mix})
+        print(f"[{tag}] epoch {epoch}: train_loss={loss:.4f} mixup={use_mix}")
         state_dict = {
             key: value
             for key, value in model.state_dict().items()
@@ -290,6 +330,14 @@ def main():
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--label-smoothing", type=float, default=0.1)
+    parser.add_argument("--mixup", type=float, default=0.2)
+    parser.add_argument("--cutmix", type=float, default=1.0)
+    parser.add_argument("--mix-prob", type=float, default=0.5)
+    parser.add_argument("--mixup-off-epochs", type=int, default=3)
+    parser.add_argument("--randaugment", type=int, default=9)
+    parser.add_argument("--no-hflip", action="store_true")
     parser.add_argument("--lambda-hier", type=float, default=0.5)
     parser.add_argument("--bottleneck", type=int, default=64)
     parser.add_argument("--tau", type=float, default=0.05)
