@@ -1,14 +1,16 @@
 .DS_Store
 __pycache__/
+**/__pycache__/
 .venv/
 .env
 /runs/
-/outputs/
 *.pt
 *.pth
 
-# Local course docs (keep off GitHub)
+# Local course docs / notes (keep off GitHub)
+docs/
 *.pdf
+NEXT_PLAN.md
 
 # Extracted images stay local; zips + CSVs live in data/
 data/train_images/

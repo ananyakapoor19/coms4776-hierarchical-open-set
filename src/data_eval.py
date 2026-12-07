@@ -8,6 +8,8 @@ import random
 from collections import defaultdict
 from pathlib import Path
 
+from paths import DATA_DIR
+
 NOVEL = "novel"
 SUPERCLASSES = ("bird", "dog", "reptile")
 
@@ -222,9 +224,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     split = commands.add_parser("split")
-    split.add_argument("--annotations", type=Path, default=Path("data/train_data.csv"))
-    split.add_argument("--super-map", type=Path, default=Path("data/superclass_mapping.csv"))
-    split.add_argument("--sub-map", type=Path, default=Path("data/subclass_mapping.csv"))
+    split.add_argument("--annotations", type=Path, default=DATA_DIR / "train_data.csv")
+    split.add_argument("--super-map", type=Path, default=DATA_DIR / "superclass_mapping.csv")
+    split.add_argument("--sub-map", type=Path, default=DATA_DIR / "subclass_mapping.csv")
     split.add_argument("--output", type=Path, required=True)
     split.add_argument("--seed", type=int, default=4776)
     split.add_argument("--hold-out-superclass", choices=SUPERCLASSES)

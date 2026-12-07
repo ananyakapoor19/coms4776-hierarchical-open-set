@@ -15,6 +15,9 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from checkpointing import last_path, load_training_checkpoint, save_training_checkpoint
+from paths import IMAGE_ROOT, RUNS_DIR, SPLITS_MAIN
+
 
 def pick_device() -> torch.device:
     if torch.backends.mps.is_available():
@@ -135,9 +138,9 @@ def write_predictions(model, loader, device, labels, path: Path, tau: float):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--splits-dir", type=Path, default=Path("data/splits/main"))
-    parser.add_argument("--image-root", type=Path, default=Path("data/train_images"))
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/linear_probe"))
+    parser.add_argument("--splits-dir", type=Path, default=SPLITS_MAIN)
+    parser.add_argument("--image-root", type=Path, default=IMAGE_ROOT)
+    parser.add_argument("--output-dir", type=Path, default=RUNS_DIR / "linear_probe")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -145,6 +148,11 @@ def main():
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--model", default="ViT-B-32")
     parser.add_argument("--pretrained", default="openai")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from output-dir/checkpoint_last.pt if present",
+    )
     args = parser.parse_args()
 
     device = pick_device()
@@ -203,10 +211,36 @@ def main():
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     history = []
-    for epoch in range(1, args.epochs + 1):
+    start_epoch = 1
+    ckpt_path = last_path(args.output_dir)
+    if args.resume and ckpt_path.exists():
+        ckpt = load_training_checkpoint(ckpt_path, map_location=device)
+        model.super_head.load_state_dict(ckpt["super_head"])
+        model.sub_head.load_state_dict(ckpt["sub_head"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        history = list(ckpt.get("history", []))
+        start_epoch = int(ckpt["epoch"]) + 1
+        print(f"resumed from {ckpt_path} at epoch {start_epoch}")
+
+    for epoch in range(start_epoch, args.epochs + 1):
         loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
         history.append({"epoch": epoch, "train_loss": loss})
         print(f"epoch {epoch}: train_loss={loss:.4f}")
+        save_training_checkpoint(
+            ckpt_path,
+            {
+                "epoch": epoch,
+                "model": args.model,
+                "pretrained": args.pretrained,
+                "super_seen": super_seen,
+                "sub_seen": sub_seen,
+                "tau": args.tau,
+                "super_head": model.super_head.state_dict(),
+                "sub_head": model.sub_head.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "history": history,
+            },
+        )
 
     checkpoint = {
         "model": args.model,
@@ -225,7 +259,7 @@ def main():
     print(f"wrote {pred_path}")
     print(
         "score with:\n"
-        f"  python3 data_eval.py score {args.splits_dir} {pred_path} --split val"
+        f"  python src/data_eval.py score {args.splits_dir} {pred_path} --split val"
     )
 
 

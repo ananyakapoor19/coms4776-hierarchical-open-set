@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-import math
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from paths import DATA_EVAL, IMAGE_ROOT, RUNS_DIR, SPLITS_MAIN
 from train_linear_probe import (
     LinearProbe,
     SplitDataset,
@@ -63,7 +63,7 @@ def write_preds(path: Path, labels: dict, logit_rows: list[dict], tau: float):
 
 def score_report(splits_dir: Path, pred_path: Path, split: str) -> dict:
     result = subprocess.run(
-        ["python3", "data_eval.py", "score", str(splits_dir), str(pred_path), "--split", split],
+        [sys.executable, str(DATA_EVAL), "score", str(splits_dir), str(pred_path), "--split", split],
         check=True,
         capture_output=True,
         text=True,
@@ -78,16 +78,16 @@ def objective(report: dict) -> float:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=Path("runs/linear_probe/linear_probe.pt"))
-    parser.add_argument("--splits-dir", type=Path, default=Path("data/splits/main"))
-    parser.add_argument("--image-root", type=Path, default=Path("data/train_images"))
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/linear_probe"))
+    parser.add_argument("--checkpoint", type=Path, default=RUNS_DIR / "linear_probe" / "linear_probe.pt")
+    parser.add_argument("--splits-dir", type=Path, default=SPLITS_MAIN)
+    parser.add_argument("--image-root", type=Path, default=IMAGE_ROOT)
+    parser.add_argument("--output-dir", type=Path, default=RUNS_DIR / "linear_probe")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument(
         "--taus",
         type=float,
         nargs="+",
-        default=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+        default=[0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
     )
     args = parser.parse_args()
 

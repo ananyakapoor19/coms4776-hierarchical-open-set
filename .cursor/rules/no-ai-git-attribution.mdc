@@ -1,0 +1,15 @@
+---
+description: Never attribute git commits or repo credit to Cursor or any AI agent
+alwaysApply: true
+---
+
+# No AI git attribution
+
+NEVER add Cursor, Claude, Copilot, ChatGPT, Grok, or any AI/agent as a contributor.
+
+Forbidden in commits, PRs, README, and release notes:
+- `Co-authored-by: Cursor <cursoragent@cursor.com>` (or any AI co-author trailer)
+- "Generated with ...", "Made with Cursor", or similar attribution
+- AI listed as author/committer
+
+When committing for this user, use only their identity and strip any auto-injected AI trailers before the commit is created. After committing, check `git log -1 --format='%B'` and rewrite if needed before push.

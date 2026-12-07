@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import open_clip
@@ -14,6 +15,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from checkpointing import last_path, load_training_checkpoint, save_training_checkpoint
+from paths import DATA_EVAL, IMAGE_ROOT, RUNS_DIR, SPLITS_MAIN
 from train_linear_probe import (
     SplitDataset,
     confidence_probs,
@@ -146,7 +149,7 @@ def train_one_epoch(
 
 def score_report(splits_dir: Path, pred_path: Path, split: str) -> dict:
     result = subprocess.run(
-        ["python3", "data_eval.py", "score", str(splits_dir), str(pred_path), "--split", split],
+        [sys.executable, str(DATA_EVAL), "score", str(splits_dir), str(pred_path), "--split", split],
         check=True,
         capture_output=True,
         text=True,
@@ -212,12 +215,44 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     history = []
-    for epoch in range(1, args.epochs + 1):
+    start_epoch = 1
+    ckpt_path = last_path(output_dir)
+    if args.resume and ckpt_path.exists():
+        ckpt = load_training_checkpoint(ckpt_path, map_location=device)
+        model.load_state_dict(ckpt["state_dict"], strict=False)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        history = list(ckpt.get("history", []))
+        start_epoch = int(ckpt["epoch"]) + 1
+        print(f"[{tag}] resumed from {ckpt_path} at epoch {start_epoch}")
+
+    for epoch in range(start_epoch, args.epochs + 1):
         loss = train_one_epoch(
             model, train_loader, criterion, optimizer, device, sub_to_super, lambda_hier
         )
         history.append({"epoch": epoch, "train_loss": loss})
         print(f"[{tag}] epoch {epoch}: train_loss={loss:.4f}")
+        state_dict = {
+            key: value
+            for key, value in model.state_dict().items()
+            if not key.startswith("backbone.")
+        }
+        save_training_checkpoint(
+            ckpt_path,
+            {
+                "epoch": epoch,
+                "tag": tag,
+                "lambda_hier": lambda_hier,
+                "model": args.model,
+                "pretrained": args.pretrained,
+                "bottleneck": args.bottleneck,
+                "super_seen": super_seen,
+                "sub_seen": sub_seen,
+                "tau": args.tau,
+                "state_dict": state_dict,
+                "optimizer": optimizer.state_dict(),
+                "history": history,
+            },
+        )
 
     torch.save(
         {
@@ -249,10 +284,10 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--splits-dir", type=Path, default=Path("data/splits/main"))
-    parser.add_argument("--image-root", type=Path, default=Path("data/train_images"))
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/v1"))
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--splits-dir", type=Path, default=SPLITS_MAIN)
+    parser.add_argument("--image-root", type=Path, default=IMAGE_ROOT)
+    parser.add_argument("--output-dir", type=Path, default=RUNS_DIR / "v1")
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--lambda-hier", type=float, default=0.5)
@@ -266,6 +301,11 @@ def main():
         nargs="+",
         default=["no_hier", "hier"],
         choices=["no_hier", "hier"],
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from variant checkpoint_last.pt if present",
     )
     args = parser.parse_args()
 

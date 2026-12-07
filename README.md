@@ -2,6 +2,20 @@
 
 Hierarchical open-set classification for bird / dog / reptile.
 
+## Layout
+
+```
+data/           # CSVs, zips, splits, extracted images
+src/            # training, scoring, calibration scripts
+results/        # tracked metrics by model
+  linear_probe/
+  v1/
+  v2/
+runs/           # local checkpoints and predictions (gitignored)
+notebooks/      # exploratory notebooks
+docs/           # local PDFs (gitignored)
+```
+
 ## Data
 
 Everything lives under `data/`:
@@ -26,8 +40,8 @@ Label order from the official mappings:
 ## Splits
 
 ```sh
-python3 data_eval.py split --output data/splits/main
-python3 data_eval.py split --output data/splits/coarse-bird --hold-out-superclass bird
+python src/data_eval.py split --output data/splits/main
+python src/data_eval.py split --output data/splits/coarse-bird --hold-out-superclass bird
 ```
 
 Main split holds out different subclasses for cal and val. Held-out breeds keep their superclass and get `novel` as the subclass label. Coarse holdout marks a whole superclass as novel.
@@ -45,13 +59,17 @@ Current main split (seed 4776):
 Predictions are JSONL. First line is `{"labels": ...}` matching `labels.json`. Then one line per image with `image_path`, `super`, and `sub` probability lists.
 
 ```sh
-python3 data_eval.py score data/splits/main path/to/preds.jsonl --split val
+python src/data_eval.py score data/splits/main path/to/preds.jsonl --split val
 ```
 
 ## Training
 
+Run from the repo root:
+
 ```sh
-python3 train_linear_probe.py
-python3 tune_tau.py
-python3 train_v1.py
+python src/train_linear_probe.py --epochs 20
+python src/tune_tau.py --checkpoint runs/linear_probe/linear_probe.pt
+python src/train_v1.py --epochs 20
+python src/calibrate.py --checkpoint runs/v1/no_hier/v1.pt --output-dir runs/v1/no_hier/calibrated
+python src/train_v2.py --epochs 20
 ```
