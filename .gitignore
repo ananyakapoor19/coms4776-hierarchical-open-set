@@ -7,3 +7,7 @@ __pycache__/
 /outputs/
 *.pt
 *.pth
+
+# Local course docs (keep off GitHub)
+*.pdf
+README.md
