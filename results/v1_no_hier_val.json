@@ -1,0 +1,28 @@
+{
+  "super": {
+    "cross_entropy": 0.025862444087425263,
+    "accuracy": 0.995847750865052,
+    "count": 1445,
+    "seen": {
+      "count": 1445,
+      "accuracy": 0.995847750865052
+    },
+    "novel": {
+      "count": 0,
+      "accuracy": null
+    }
+  },
+  "sub": {
+    "cross_entropy": 24.081510810807355,
+    "accuracy": 0.23875432525951557,
+    "count": 1445,
+    "seen": {
+      "count": 445,
+      "accuracy": 0.7752808988764045
+    },
+    "novel": {
+      "count": 1000,
+      "accuracy": 0.0
+    }
+  }
+}
