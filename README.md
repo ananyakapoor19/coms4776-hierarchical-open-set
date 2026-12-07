@@ -2,19 +2,6 @@
 
 COMS 4776 competition pipeline: shared open-set splits and a local evaluator.
 
-## Setup for teammates
-
-1. Clone this repo (`train_images.zip` and `test_images.zip` are already in the root).
-2. Unzip the images:
-
-```sh
-unzip -o train_images.zip
-unzip -o test_images.zip
-```
-
-You should get `train_images/` and `test_images/` next to `train_data.csv`.  
-Labels, mappings, splits, and image zips are all in the repo.
-
 ## Competition encoding
 
 Official label order (from the released mappings):
