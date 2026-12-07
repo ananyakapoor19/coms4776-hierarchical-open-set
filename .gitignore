@@ -10,4 +10,7 @@ __pycache__/
 
 # Local course docs (keep off GitHub)
 *.pdf
-README.md
+train_images/
+test_images/
+__MACOSX/
+*.zip
