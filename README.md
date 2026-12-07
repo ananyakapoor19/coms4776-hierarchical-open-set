@@ -2,6 +2,21 @@
 
 COMS 4776 competition pipeline: shared open-set splits and a local evaluator.
 
+## Setup for teammates
+
+1. Clone this repo.
+2. Download the official dataset from Google Drive:  
+   https://drive.google.com/drive/folders/1pu04H7-4pCamLKD3MyeybogXIZ2uZcgx?usp=sharing
+3. Place `train_images.zip` and `test_images.zip` in the repo root, then unzip:
+
+```sh
+unzip -o train_images.zip
+unzip -o test_images.zip
+```
+
+You should get `train_images/` and `test_images/` next to `train_data.csv`.  
+Labels, mappings, and the locked splits are already in the repo — only the image zips are Drive-only.
+
 ## Competition encoding
 
 Official label order (from the released mappings):
