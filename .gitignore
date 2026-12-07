@@ -13,4 +13,5 @@ __pycache__/
 train_images/
 test_images/
 __MACOSX/
-*.zip
+# Image zips are tracked in repo root for teammates
+# *.zip
