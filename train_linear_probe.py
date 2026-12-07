@@ -135,8 +135,8 @@ def write_predictions(model, loader, device, labels, path: Path, tau: float):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--splits-dir", type=Path, default=Path("splits/main"))
-    parser.add_argument("--image-root", type=Path, default=Path("train_images"))
+    parser.add_argument("--splits-dir", type=Path, default=Path("data/splits/main"))
+    parser.add_argument("--image-root", type=Path, default=Path("data/train_images"))
     parser.add_argument("--output-dir", type=Path, default=Path("runs/linear_probe"))
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=64)

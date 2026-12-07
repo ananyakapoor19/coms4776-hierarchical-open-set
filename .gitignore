@@ -2,7 +2,6 @@
 __pycache__/
 .venv/
 .env
-/data/
 /runs/
 /outputs/
 *.pt
@@ -10,8 +9,9 @@ __pycache__/
 
 # Local course docs (keep off GitHub)
 *.pdf
-train_images/
-test_images/
+
+# Extracted images stay local; zips + CSVs live in data/
+data/train_images/
+data/test_images/
+data/**/__MACOSX/
 __MACOSX/
-# Image zips are tracked in repo root for teammates
-# *.zip
