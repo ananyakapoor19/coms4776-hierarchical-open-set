@@ -1,0 +1,64 @@
+{
+  "kind": "linear_probe",
+  "checkpoint": "runs/linear_probe_e20/linear_probe.pt",
+  "pca_dim": 64,
+  "hierarchy_couple": true,
+  "super_temp": 0.2923600971698761,
+  "sub_temp": 0.2914322316646576,
+  "cal": {
+    "super": {
+      "cross_entropy": 0.011410861507671106,
+      "accuracy": 0.9961389961389961,
+      "count": 1295,
+      "seen": {
+        "count": 1295,
+        "accuracy": 0.9961389961389961
+      },
+      "novel": {
+        "count": 0,
+        "accuracy": null
+      }
+    },
+    "sub": {
+      "cross_entropy": 0.6439331460556017,
+      "accuracy": 0.7868725868725869,
+      "count": 1295,
+      "seen": {
+        "count": 445,
+        "accuracy": 0.5146067415730337
+      },
+      "novel": {
+        "count": 850,
+        "accuracy": 0.9294117647058824
+      }
+    }
+  },
+  "val": {
+    "super": {
+      "cross_entropy": 0.009632978887450022,
+      "accuracy": 0.9972318339100346,
+      "count": 1445,
+      "seen": {
+        "count": 1445,
+        "accuracy": 0.9972318339100346
+      },
+      "novel": {
+        "count": 0,
+        "accuracy": null
+      }
+    },
+    "sub": {
+      "cross_entropy": 0.7709758653635781,
+      "accuracy": 0.6795847750865052,
+      "count": 1445,
+      "seen": {
+        "count": 445,
+        "accuracy": 0.5101123595505618
+      },
+      "novel": {
+        "count": 1000,
+        "accuracy": 0.755
+      }
+    }
+  }
+}

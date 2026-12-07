@@ -1,0 +1,68 @@
+[
+  {
+    "tag": "no_hier",
+    "lambda_hier": 0.0,
+    "val": {
+      "super": {
+        "cross_entropy": 0.017732844394952728,
+        "accuracy": 0.9979238754325259,
+        "count": 1445,
+        "seen": {
+          "count": 1445,
+          "accuracy": 0.9979238754325259
+        },
+        "novel": {
+          "count": 0,
+          "accuracy": null
+        }
+      },
+      "sub": {
+        "cross_entropy": 23.96851200817614,
+        "accuracy": 0.28096885813148786,
+        "count": 1445,
+        "seen": {
+          "count": 445,
+          "accuracy": 0.9123595505617977
+        },
+        "novel": {
+          "count": 1000,
+          "accuracy": 0.0
+        }
+      }
+    },
+    "pred_path": "runs/v1_e20/no_hier/predictions_val_tau_0.05.jsonl"
+  },
+  {
+    "tag": "hier",
+    "lambda_hier": 0.5,
+    "val": {
+      "super": {
+        "cross_entropy": 0.011913488444715388,
+        "accuracy": 0.9979238754325259,
+        "count": 1445,
+        "seen": {
+          "count": 1445,
+          "accuracy": 0.9979238754325259
+        },
+        "novel": {
+          "count": 0,
+          "accuracy": null
+        }
+      },
+      "sub": {
+        "cross_entropy": 23.98406057532332,
+        "accuracy": 0.2782006920415225,
+        "count": 1445,
+        "seen": {
+          "count": 445,
+          "accuracy": 0.903370786516854
+        },
+        "novel": {
+          "count": 1000,
+          "accuracy": 0.0
+        }
+      }
+    },
+    "pred_path": "runs/v1_e20/hier/predictions_val_tau_0.05.jsonl"
+  }
+]
