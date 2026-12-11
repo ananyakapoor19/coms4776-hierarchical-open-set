@@ -42,13 +42,26 @@ class ResidualAdapter(nn.Module):
 
 
 class HierarchicalAdapters(nn.Module):
-    """Shared frozen backbone with super → sub residual adapters."""
+    """Shared backbone with super → sub residual adapters."""
 
-    def __init__(self, backbone, feature_dim: int, n_super: int, n_sub: int, bottleneck: int = 64):
+    def __init__(
+        self,
+        backbone,
+        feature_dim: int,
+        n_super: int,
+        n_sub: int,
+        bottleneck: int = 64,
+        *,
+        freeze_backbone: bool = True,
+    ):
         super().__init__()
         self.backbone = backbone
-        for parameter in self.backbone.parameters():
-            parameter.requires_grad = False
+        self.freeze_backbone = freeze_backbone
+        for name, parameter in self.backbone.named_parameters():
+            if not name.startswith("visual."):
+                parameter.requires_grad = False
+            else:
+                parameter.requires_grad = not freeze_backbone
         self.super_adapter = ResidualAdapter(feature_dim, bottleneck)
         self.sub_adapter = ResidualAdapter(feature_dim, bottleneck)
         self.super_to_sub = nn.Linear(feature_dim, feature_dim)
@@ -56,7 +69,10 @@ class HierarchicalAdapters(nn.Module):
         self.sub_head = nn.Linear(feature_dim, n_sub)
 
     def encode(self, images: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
+        if self.freeze_backbone:
+            with torch.no_grad():
+                features = self.backbone.encode_image(images)
+        else:
             features = self.backbone.encode_image(images)
         return features / features.norm(dim=-1, keepdim=True).clamp_min(1e-8)
 
@@ -117,11 +133,34 @@ def trainable_params(model: HierarchicalAdapters):
     ]
 
 
+def build_optimizer(
+    model: HierarchicalAdapters,
+    lr: float,
+    backbone_lr_mult: float,
+    weight_decay: float,
+):
+    groups = [
+        {"params": trainable_params(model), "lr": lr, "weight_decay": weight_decay},
+    ]
+    if backbone_lr_mult > 0 and not model.freeze_backbone:
+        vis_params = [p for p in model.backbone.visual.parameters() if p.requires_grad]
+        if vis_params:
+            groups.append(
+                {
+                    "params": vis_params,
+                    "lr": lr * backbone_lr_mult,
+                    "weight_decay": weight_decay,
+                }
+            )
+    return torch.optim.AdamW(groups)
+
+
 def train_one_epoch(
     model,
     loader,
     criterion,
     optimizer,
+    scaler,
     device,
     sub_to_super,
     lambda_hier: float,
@@ -130,16 +169,20 @@ def train_one_epoch(
     cutmix_alpha: float,
     mix_prob: float,
     use_mix: bool,
+    use_amp: bool,
 ):
     model.train()
     model.backbone.eval()
+    if not model.freeze_backbone:
+        model.backbone.visual.train()
     total_loss = 0.0
     total = 0
     sub_to_super = sub_to_super.to(device)
+    amp_device = "cuda" if device.type == "cuda" else "cpu"
     for images, super_y, sub_y, _ in tqdm(loader, desc="train", leave=False):
-        images = images.to(device)
-        super_y = super_y.to(device)
-        sub_y = sub_y.to(device)
+        images = images.to(device, non_blocking=True)
+        super_y = super_y.to(device, non_blocking=True)
+        sub_y = sub_y.to(device, non_blocking=True)
         if use_mix:
             mixed = apply_mixup_cutmix(
                 images,
@@ -150,18 +193,24 @@ def train_one_epoch(
                 mix_prob=mix_prob,
             )
             images = mixed.images
-            super_logits, sub_logits, _ = model(images)
-            loss = mixed_ce(
-                criterion, super_logits, mixed.super_a, mixed.super_b, mixed.lam
-            ) + mixed_ce(criterion, sub_logits, mixed.sub_a, mixed.sub_b, mixed.lam)
-        else:
-            super_logits, sub_logits, _ = model(images)
-            loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
-        if lambda_hier > 0:
-            loss = loss + lambda_hier * hierarchy_loss(super_logits, sub_logits, sub_to_super)
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
+        with torch.amp.autocast(amp_device, enabled=use_amp):
+            super_logits, sub_logits, _ = model(images)
+            if use_mix:
+                loss = mixed_ce(
+                    criterion, super_logits, mixed.super_a, mixed.super_b, mixed.lam
+                ) + mixed_ce(criterion, sub_logits, mixed.sub_a, mixed.sub_b, mixed.lam)
+            else:
+                loss = criterion(super_logits, super_y) + criterion(sub_logits, sub_y)
+            if lambda_hier > 0:
+                loss = loss + lambda_hier * hierarchy_loss(super_logits, sub_logits, sub_to_super)
+        if scaler is not None and use_amp:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
         total_loss += loss.item() * images.size(0)
         total += images.size(0)
     return total_loss / max(total, 1)
@@ -179,6 +228,8 @@ def score_report(splits_dir: Path, pred_path: Path, split: str) -> dict:
 
 def run_variant(args, lambda_hier: float, tag: str) -> dict:
     device = pick_device()
+    use_amp = (not args.no_amp) and device.type == "cuda"
+    freeze_backbone = args.backbone_lr_mult <= 0
     labels = json.loads((args.splits_dir / "labels.json").read_text())
     super_seen, sub_seen = seen_labels(labels)
     fit_rows = [
@@ -204,6 +255,7 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
         len(super_seen),
         len(sub_seen),
         bottleneck=args.bottleneck,
+        freeze_backbone=freeze_backbone,
     ).to(device)
 
     super_to_idx = {name: i for i, name in enumerate(super_seen)}
@@ -235,11 +287,8 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
     )
 
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-    optimizer = torch.optim.AdamW(
-        trainable_params(model),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+    optimizer = build_optimizer(model, args.lr, args.backbone_lr_mult, args.weight_decay)
+    scaler = torch.amp.GradScaler("cuda") if use_amp else None
     output_dir = args.output_dir / tag
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -249,6 +298,8 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
     if args.resume and ckpt_path.exists():
         ckpt = load_training_checkpoint(ckpt_path, map_location=device)
         model.load_state_dict(ckpt["state_dict"], strict=False)
+        if "backbone_visual" in ckpt:
+            model.backbone.visual.load_state_dict(ckpt["backbone_visual"])
         optimizer.load_state_dict(ckpt["optimizer"])
         history = list(ckpt.get("history", []))
         start_epoch = int(ckpt["epoch"]) + 1
@@ -261,6 +312,7 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
             train_loader,
             criterion,
             optimizer,
+            scaler,
             device,
             sub_to_super,
             lambda_hier,
@@ -268,6 +320,7 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
             cutmix_alpha=args.cutmix,
             mix_prob=args.mix_prob,
             use_mix=use_mix,
+            use_amp=use_amp,
         )
         history.append({"epoch": epoch, "train_loss": loss, "mixup": use_mix})
         print(f"[{tag}] epoch {epoch}: train_loss={loss:.4f} mixup={use_mix}")
@@ -276,43 +329,45 @@ def run_variant(args, lambda_hier: float, tag: str) -> dict:
             for key, value in model.state_dict().items()
             if not key.startswith("backbone.")
         }
-        save_training_checkpoint(
-            ckpt_path,
-            {
-                "epoch": epoch,
-                "tag": tag,
-                "lambda_hier": lambda_hier,
-                "model": args.model,
-                "pretrained": args.pretrained,
-                "bottleneck": args.bottleneck,
-                "super_seen": super_seen,
-                "sub_seen": sub_seen,
-                "tau": args.tau,
-                "state_dict": state_dict,
-                "optimizer": optimizer.state_dict(),
-                "history": history,
-            },
-        )
-
-    torch.save(
-        {
+        ckpt_payload = {
+            "epoch": epoch,
             "tag": tag,
             "lambda_hier": lambda_hier,
             "model": args.model,
             "pretrained": args.pretrained,
             "bottleneck": args.bottleneck,
+            "backbone_lr_mult": args.backbone_lr_mult,
             "super_seen": super_seen,
             "sub_seen": sub_seen,
             "tau": args.tau,
-            "state_dict": {
-                key: value
-                for key, value in model.state_dict().items()
-                if not key.startswith("backbone.")
-            },
+            "state_dict": state_dict,
+            "optimizer": optimizer.state_dict(),
             "history": history,
+        }
+        if not freeze_backbone:
+            ckpt_payload["backbone_visual"] = model.backbone.visual.state_dict()
+        save_training_checkpoint(ckpt_path, ckpt_payload)
+
+    final_payload = {
+        "tag": tag,
+        "lambda_hier": lambda_hier,
+        "model": args.model,
+        "pretrained": args.pretrained,
+        "bottleneck": args.bottleneck,
+        "backbone_lr_mult": args.backbone_lr_mult,
+        "super_seen": super_seen,
+        "sub_seen": sub_seen,
+        "tau": args.tau,
+        "state_dict": {
+            key: value
+            for key, value in model.state_dict().items()
+            if not key.startswith("backbone.")
         },
-        output_dir / "v1.pt",
-    )
+        "history": history,
+    }
+    if not freeze_backbone:
+        final_payload["backbone_visual"] = model.backbone.visual.state_dict()
+    torch.save(final_payload, output_dir / "v1.pt")
 
     pred_path = output_dir / f"predictions_val_tau_{args.tau:.2f}.jsonl"
     write_predictions(model, val_loader, device, labels, pred_path, args.tau)
@@ -330,6 +385,13 @@ def main():
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--backbone-lr-mult",
+        type=float,
+        default=0.0,
+        help="Backbone LR multiplier relative to head LR (0 freezes backbone; 0.1 = 10x smaller)",
+    )
+    parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--mixup", type=float, default=0.2)

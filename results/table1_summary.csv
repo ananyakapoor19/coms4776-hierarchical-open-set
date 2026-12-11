@@ -1,0 +1,20 @@
+Model / Variant,Super CE ↓,Sub CE ↓,Super Acc (All / Seen / Novel),Sub Acc (All / Seen / Novel)
+"Official Baseline (CLIP/B-32, Proposal)",1.36,4.44,80.42% / 99.14% / 32.91%,13.10% / 60.75% / 0.24%
+Ablation 1: Linear Probe + Tau Sweep,0.133,9.9645,99.72% / 99.72% / N/A,71.21% / 28.54% / 90.20%
+Linear Probe + Energy+PCA,0.0114,0.8402,99.72% / 99.72% / N/A,68.86% / 42.25% / 80.70%
+"Model V1 (frozen B-32, no_hier) + Energy+PCA",0.009,0.4754,99.72% / 99.72% / N/A,81.87% / 60.00% / 91.60%
+"Model V1 (frozen B-32, hier, nomix) + Energy+PCA",0.0071,0.4596,99.72% / 99.72% / N/A,84.01% / 52.58% / 98.00%
+"Model V1 (frozen B-32, hier) + Energy+PCA",0.0069,0.5345,99.86% / 99.86% / N/A,81.25% / 49.89% / 95.20%
+"Model V1 (ViT-B/16 FT 10x, hier) + Energy+PCA",0.0395,0.4112,98.96% / 98.96% / N/A,85.54% / 74.61% / 90.40%
+Model V2 (no_hier) + Energy+PCA,0.008,0.1872,99.65% / 99.65% / N/A,94.33% / 88.54% / 96.90%
+"Model V2 (hier, nomix) + Energy+PCA",0.0277,0.2311,99.24% / 99.24% / N/A,92.53% / 87.42% / 94.80%
+Model V2 (hier) + Energy,0.0098,0.3172,99.65% / 99.65% / N/A,88.51% / 86.97% / 89.20%
+Model V2 (hier) + Energy+PCA,0.0099,0.2316,99.65% / 99.65% / N/A,91.76% / 85.17% / 94.70%
+"Coarse-Bird: V1 (ViT-B/16 FT, coupled)",0.1318,0.2458,94.74% / 97.13% / 92.22%,93.89% / 74.77% / 97.84%
+"Coarse-Bird: V1 (ViT-B/16 FT, nocouple)",0.1318,0.2502,94.74% / 97.13% / 92.22%,93.63% / 75.08% / 97.46%
+Coarse-Bird: V2 (coupled),0.1592,0.1902,93.79% / 95.38% / 92.11%,94.16% / 75.08% / 98.10%
+Coarse-Bird: V2 (nocouple),0.1592,0.1677,93.79% / 95.38% / 92.11%,94.89% / 82.77% / 97.40%
+Coarse-Dog: V2 (coupled),0.1466,0.1444,94.61% / 94.46% / 94.76%,95.69% / 85.17% / 97.43%
+Coarse-Dog: V2 (nocouple),0.1466,0.142,94.61% / 94.46% / 94.76%,96.03% / 88.28% / 97.32%
+Coarse-Reptile: V2 (coupled),0.4044,0.1258,83.72% / 87.22% / 81.00%,96.87% / 78.18% / 99.67%
+Coarse-Reptile: V2 (nocouple),0.4044,0.0994,83.72% / 87.22% / 81.00%,98.10% / 93.82% / 98.74%

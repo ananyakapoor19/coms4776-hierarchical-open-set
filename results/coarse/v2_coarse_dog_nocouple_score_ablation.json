@@ -1,0 +1,67 @@
+{
+  "energy_pca": {
+    "kind": "v2",
+    "checkpoint": "runs/v2_coarse_dog/hier/v2.pt",
+    "score_mode": "energy_pca",
+    "pca_dim": 64,
+    "hierarchy_couple": false,
+    "super_temp": 0.35150712728500366,
+    "sub_temp": 0.9554675221443176,
+    "cal": {
+      "super": {
+        "cross_entropy": 0.22523855196029727,
+        "accuracy": 0.9237156201349248,
+        "count": 1927,
+        "seen": {
+          "count": 893,
+          "accuracy": 0.8902575587905935
+        },
+        "novel": {
+          "count": 1034,
+          "accuracy": 0.9526112185686654
+        }
+      },
+      "sub": {
+        "cross_entropy": 0.1534957114676459,
+        "accuracy": 0.9449922158796056,
+        "count": 1927,
+        "seen": {
+          "count": 290,
+          "accuracy": 0.8655172413793103
+        },
+        "novel": {
+          "count": 1637,
+          "accuracy": 0.9590714722052535
+        }
+      }
+    },
+    "val": {
+      "super": {
+        "cross_entropy": 0.14661236744979622,
+        "accuracy": 0.9461312438785504,
+        "count": 2042,
+        "seen": {
+          "count": 992,
+          "accuracy": 0.9445564516129032
+        },
+        "novel": {
+          "count": 1050,
+          "accuracy": 0.9476190476190476
+        }
+      },
+      "sub": {
+        "cross_entropy": 0.14204307403860056,
+        "accuracy": 0.9603330068560235,
+        "count": 2042,
+        "seen": {
+          "count": 290,
+          "accuracy": 0.8827586206896552
+        },
+        "novel": {
+          "count": 1752,
+          "accuracy": 0.9731735159817352
+        }
+      }
+    }
+  }
+}

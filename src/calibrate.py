@@ -24,6 +24,7 @@ from train_linear_probe import (
     seen_labels,
 )
 from train_v1 import HierarchicalAdapters
+from train_v2 import DualEncoder, DualImageDataset, build_cnn_backbone
 
 
 def score_report(splits_dir: Path, pred_path: Path, split: str) -> dict:
@@ -48,21 +49,42 @@ def mapped_rows(rows, super_seen, sub_seen):
 
 
 @torch.no_grad()
-def collect_outputs(model, loader, device):
+def collect_outputs(model, loader, device, kind: str = "v1"):
     model.eval()
-    paths, supers, subs, feats = [], [], [], []
+    paths, supers, subs, super_feats, sub_feats = [], [], [], [], []
+    if kind == "v2":
+        for clip_images, cnn_images, _, _, image_paths in tqdm(loader, desc="encode", leave=False):
+            clip_images = clip_images.to(device)
+            cnn_images = cnn_images.to(device)
+            super_logits, sub_logits, clip_feat, cnn_feat = model(clip_images, cnn_images)
+            paths.extend(image_paths)
+            supers.append(super_logits.detach().cpu())
+            subs.append(sub_logits.detach().cpu())
+            super_feats.append(clip_feat.detach().cpu())
+            sub_feats.append(cnn_feat.detach().cpu())
+        return {
+            "image_path": paths,
+            "super_logits": torch.cat(supers),
+            "sub_logits": torch.cat(subs),
+            "super_features": torch.cat(super_feats),
+            "sub_features": torch.cat(sub_feats),
+        }
+
     for images, _, _, image_paths in tqdm(loader, desc="encode", leave=False):
         images = images.to(device)
         super_logits, sub_logits, features = model(images)
         paths.extend(image_paths)
         supers.append(super_logits.detach().cpu())
         subs.append(sub_logits.detach().cpu())
-        feats.append(features.detach().cpu())
+        feats_cpu = features.detach().cpu()
+        super_feats.append(feats_cpu)
+        sub_feats.append(feats_cpu)
     return {
         "image_path": paths,
         "super_logits": torch.cat(supers),
         "sub_logits": torch.cat(subs),
-        "features": torch.cat(feats),
+        "super_features": torch.cat(super_feats),
+        "sub_features": torch.cat(sub_feats),
     }
 
 
@@ -203,6 +225,30 @@ def load_model(checkpoint: Path, device: torch.device):
     n_super = len(ckpt["super_seen"])
     n_sub = len(ckpt["sub_seen"])
 
+    if ckpt.get("model") == "v2_dual_encoder":
+        clip_backbone, _, clip_preprocess = open_clip.create_model_and_transforms(
+            ckpt["clip_model"], pretrained=ckpt["clip_pretrained"]
+        )
+        clip_backbone = clip_backbone.to(device)
+        cnn_backbone, cnn_dim, cnn_preprocess = build_cnn_backbone(pretrained=False)
+        cnn_backbone = cnn_backbone.to(device)
+        model = DualEncoder(
+            clip_backbone,
+            cnn_backbone,
+            cnn_dim,
+            n_super,
+            n_sub,
+            cosine_scale=ckpt.get("cosine_scale", 20.0),
+            freeze_backbones=ckpt.get("freeze_backbones", False),
+        ).to(device)
+        if "clip_visual" in ckpt:
+            model.clip_backbone.visual.load_state_dict(ckpt["clip_visual"])
+        if "cnn_backbone" in ckpt:
+            model.cnn_backbone.load_state_dict(ckpt["cnn_backbone"])
+        model.super_head.load_state_dict(ckpt["super_head"])
+        model.sub_head.load_state_dict(ckpt["sub_head"])
+        return model, (clip_preprocess, cnn_preprocess), ckpt, "v2"
+
     backbone, _, preprocess = open_clip.create_model_and_transforms(
         ckpt["model"], pretrained=ckpt["pretrained"]
     )
@@ -216,8 +262,11 @@ def load_model(checkpoint: Path, device: torch.device):
             n_super,
             n_sub,
             bottleneck=ckpt.get("bottleneck", 64),
+            freeze_backbone=ckpt.get("backbone_lr_mult", 0.0) <= 0,
         ).to(device)
         model.load_state_dict(ckpt["state_dict"], strict=False)
+        if "backbone_visual" in ckpt:
+            model.backbone.visual.load_state_dict(ckpt["backbone_visual"])
         kind = "v1"
     elif "super_head" in ckpt:
         model = LinearProbe(backbone, feature_dim, n_super, n_sub).to(device)
@@ -257,7 +306,13 @@ def main():
     sub_to_idx = {name: i for i, name in enumerate(sub_seen)}
 
     def make_loader(rows: list[dict]) -> DataLoader:
-        dataset = SplitDataset(rows, args.image_root, preprocess, super_to_idx, sub_to_idx)
+        if kind == "v2":
+            clip_preprocess, cnn_preprocess = preprocess
+            dataset = DualImageDataset(
+                rows, args.image_root, clip_preprocess, cnn_preprocess, super_to_idx, sub_to_idx
+            )
+        else:
+            dataset = SplitDataset(rows, args.image_root, preprocess, super_to_idx, sub_to_idx)
         return DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     def loader_for(split: str) -> tuple[DataLoader, list[dict]]:
@@ -270,16 +325,26 @@ def main():
         if row["super_label"] != "novel" and row["sub_label"] != "novel"
     ]
     fit_loader = make_loader(fit_rows_raw)
-    fit_out = collect_outputs(model, fit_loader, device)
-    mean, components = fit_pca(fit_out["features"], min(args.pca_dim, fit_out["features"].size(1)))
+    fit_out = collect_outputs(model, fit_loader, device, kind=kind)
+    super_mean, super_components = fit_pca(
+        fit_out["super_features"], min(args.pca_dim, fit_out["super_features"].size(1))
+    )
+    if kind == "v2":
+        sub_mean, sub_components = fit_pca(
+            fit_out["sub_features"], min(args.pca_dim, fit_out["sub_features"].size(1))
+        )
+    else:
+        sub_mean, sub_components = super_mean, super_components
 
     cal_loader, cal_rows = loader_for("cal")
     val_loader, val_rows = loader_for("val")
-    cal_out = collect_outputs(model, cal_loader, device)
-    val_out = collect_outputs(model, val_loader, device)
+    cal_out = collect_outputs(model, cal_loader, device, kind=kind)
+    val_out = collect_outputs(model, val_loader, device, kind=kind)
 
-    cal_res = residual_norm(cal_out["features"], mean, components)
-    val_res = residual_norm(val_out["features"], mean, components)
+    cal_res_super = residual_norm(cal_out["super_features"], super_mean, super_components)
+    cal_res_sub = residual_norm(cal_out["sub_features"], sub_mean, sub_components)
+    val_res_super = residual_norm(val_out["super_features"], super_mean, super_components)
+    val_res_sub = residual_norm(val_out["sub_features"], sub_mean, sub_components)
     cal_e_super = energy_score(cal_out["super_logits"])
     cal_e_sub = energy_score(cal_out["sub_logits"])
     val_e_super = energy_score(val_out["super_logits"])
@@ -299,7 +364,7 @@ def main():
         super_cal = fit_calibrator(
             cal_out["super_logits"],
             cal_e_super,
-            cal_res,
+            cal_res_super,
             super_targets,
             use_residual=use_residual,
             steps=args.steps,
@@ -307,21 +372,21 @@ def main():
         sub_cal = fit_calibrator(
             cal_out["sub_logits"],
             cal_e_sub,
-            cal_res,
+            cal_res_sub,
             sub_targets,
             use_residual=use_residual,
             steps=args.steps,
         )
 
-        def predict(out, e_super, e_sub, res, super_cal=super_cal, sub_cal=sub_cal):
-            super_probs = apply_calibrator(super_cal, out["super_logits"], e_super, res)
-            sub_probs = apply_calibrator(sub_cal, out["sub_logits"], e_sub, res)
+        def predict(out, e_super, e_sub, res_super, res_sub, super_cal=super_cal, sub_cal=sub_cal):
+            super_probs = apply_calibrator(super_cal, out["super_logits"], e_super, res_super)
+            sub_probs = apply_calibrator(sub_cal, out["sub_logits"], e_sub, res_sub)
             if not args.no_hierarchy_couple:
                 sub_probs = couple_hierarchy(super_probs, sub_probs)
             return super_probs, sub_probs
 
-        cal_super, cal_sub = predict(cal_out, cal_e_super, cal_e_sub, cal_res)
-        val_super, val_sub = predict(val_out, val_e_super, val_e_sub, val_res)
+        cal_super, cal_sub = predict(cal_out, cal_e_super, cal_e_sub, cal_res_super, cal_res_sub)
+        val_super, val_sub = predict(val_out, val_e_super, val_e_sub, val_res_super, val_res_sub)
 
         cal_pred = mode_dir / "predictions_cal_calibrated.jsonl"
         val_pred = mode_dir / "predictions_val_calibrated.jsonl"
@@ -343,8 +408,12 @@ def main():
         torch.save(
             {
                 "score_mode": score_mode,
-                "mean": mean,
-                "components": components,
+                "mean": super_mean,
+                "components": super_components,
+                "super_mean": super_mean,
+                "super_components": super_components,
+                "sub_mean": sub_mean,
+                "sub_components": sub_components,
                 "super_cal": super_cal.state_dict(),
                 "sub_cal": sub_cal.state_dict(),
                 "use_residual": use_residual,
