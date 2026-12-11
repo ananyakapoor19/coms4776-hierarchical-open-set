@@ -1,0 +1,261 @@
+\documentclass{article}
+% Use neurips_2026.sty when compiling in Overleaf:
+\usepackage[final]{neurips_2026}
+\makeatletter
+\renewcommand{\@noticestring}{}
+\makeatother
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\newtheorem{proposition}{Proposition}
+
+\title{Hierarchical Transfer Learning with Open-Set Calibration for Fine-Grained Image Classification}
+
+\author{
+  Manav Munjal (\texttt{mm6840}) \quad
+  Sreenivas Karthik Bandi (\texttt{sb5181}) \quad
+  Ananya Kapoor (\texttt{ak5447}) \\
+  Department of Computer Science, Columbia University
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Standard closed-set image classifiers assume identical label spaces and class frequencies at training and test time, causing severe cross-entropy degradation when deployed under distribution shift and unseen categories. In this work, we address the COMS 4776 Multi-Label Classification Competition, where a model must jointly predict a coarse super-class (\{\texttt{bird}, \texttt{dog}, \texttt{reptile}, \texttt{novel}\}) and a fine-grained sub-class (87 training species plus \texttt{novel}) from $64 \times 64$ images. Building on a leakage-free three-way partition ($\mathcal{D}_{\text{fit}}$, $\mathcal{D}_{\text{cal}}$, $\mathcal{D}_{\text{val}}$) and held-out super-class rotations, we implement and systematically compare three progressively stronger transfer architectures: (1) a frozen CLIP linear probe, (2) a Shared Backbone with Hierarchical Residual Adapters (\textbf{Model V1}), and (3) a Decoupled Dual-Encoder combining CLIP ViT-B/32 for coarse boundaries with ConvNeXt-Small and a normalized cosine-similarity head for fine-grained discrimination (\textbf{Model V2}). Rather than relying on hard confidence thresholding, we learn a calibrated \texttt{novel} logit combining free energy, PCA feature subspace residual norms, temperature scaling, and hierarchical novelty coupling. On $\mathcal{D}_{\text{val}}$, our best decoupled Model V2 reduces sub-class cross-entropy from \textbf{4.44} (official CLIP/B-32 baseline) to \textbf{0.1872} while lifting overall sub-class accuracy from \textbf{13.10\%} to \textbf{94.33\%} (88.54\% seen, 96.90\% novel). Across held-out super-class rotations, our calibrator raises novel super-class detection from \textbf{32.91\%} to \textbf{92.11\%--94.76\%} on \texttt{bird} and \texttt{dog} (\textbf{81.00\%} on \texttt{reptile}). Finally, we identify and resolve a cross-model calibration scale shift for full 87-class inference on the 11,180 competition test images.
+\end{abstract}
+
+\section{Introduction}
+Real-world visual recognition systems rarely operate under the closed-world assumption. In the COMS 4776 Multi-Label Classification Competition, models are trained on 6,288 low-resolution ($64 \times 64$) images spanning three coarse super-classes---\texttt{bird} (1,850 images), \texttt{dog} (2,084 images), and \texttt{reptile} (2,354 images)---and 87 fine-grained sub-classes. At test time (11,180 images), the evaluation distribution shifts in two ways: (i) class frequencies change substantially between training and testing, and (ii) images from previously unseen sub-classes and even unseen super-classes appear and must be assigned to an explicit \texttt{novel} class at both taxonomic levels.
+
+Moreover, the competition evaluates models using both classification accuracy (overall, seen, and unseen/novel) and \emph{categorical cross-entropy} across all classes including \texttt{novel}. As a result, hard softmax thresholding is fundamentally misaligned with the objective: confident misclassifications on unseen inputs incur catastrophic log-loss penalties. While the provided CLIP/B-32 baseline achieves 99.14\% accuracy on seen super-classes, it drops to 32.91\% on unseen super-classes (overall 80.42\%, CE 1.36) and collapses on fine-grained sub-classes (0.24\% unseen accuracy, 60.75\% seen accuracy, 13.10\% overall accuracy, CE 4.44).
+
+To address these challenges, we develop an end-to-end hierarchical transfer learning and open-set calibration pipeline:
+\begin{itemize}
+    \item \textbf{Leakage-free open-set evaluation:} We partition the labeled training set into disjoint fit ($\mathcal{D}_{\text{fit}}$), open-set calibration ($\mathcal{D}_{\text{cal}}$), and locked validation ($\mathcal{D}_{\text{val}}$) sets, augmented by three full super-class hold-out rotations (\texttt{coarse-bird}, \texttt{coarse-dog}, \texttt{coarse-reptile}).
+    \item \textbf{Two transfer architectures:} We compare a Shared Backbone with Hierarchical Residual Adapters (\textbf{Model V1}) against a Decoupled Dual-Encoder (\textbf{Model V2}) pairing CLIP ViT-B/32 with ConvNeXt-Small and a normalized cosine-similarity head, trained with a $10\times$ smaller learning rate on the pretrained backbones than on the new heads.
+    \item \textbf{Two-stage open-set calibration and hierarchical coupling:} We freeze Stage 1 encoders and calibrate an explicit \texttt{novel} logit from free energy and PCA subspace residuals on $\mathcal{D}_{\text{cal}}$, followed by temperature scaling and hierarchical probability mass transfer from super-class novelty ($q_{\text{nov}}$) to sub-class novelty.
+\end{itemize}
+
+\section{Related Work}
+\textbf{Pretrained Backbones and Parameter-Efficient Adaptation.} Large vision-language models such as CLIP~\cite{radford2021learning} and modern convolutional backbones such as ConvNeXt~\cite{liu2022convnet} provide strong transferable visual features. However, aggressively fine-tuning large networks on a small, low-resolution dataset ($64 \times 64$) risks overfitting to seen classes and degrading open-set separability. Bottleneck adapters~\cite{houlsby2019parameter} and CLIP-Adapter~\cite{gao2024clip} mitigate this by freezing or lightly tuning the backbone with residual bottleneck projections, while differential learning rates and cosine-similarity classifiers balance frequent and rare fine-grained categories.
+
+\textbf{Out-of-Distribution (OOD) Detection and Open-Set Calibration.} Maximum softmax probability~\cite{hendrycks2017baseline} tends to be overconfident on unfamiliar inputs, motivating OpenMax~\cite{bendale2016towards}, Energy-based OOD scoring~\cite{liu2020energy}, Mahalanobis distance~\cite{lee2018simple}, and Virtual Logit Matching (ViM)~\cite{wang2022vim}, which combines logit norms with feature subspace residuals. Because our competition scores categorical cross-entropy over $\{\text{seen}\} \cup \{\texttt{novel}\}$, binary OOD rejection is insufficient; we instead learn calibrated probabilities alongside hierarchical class constraints~\cite{bertinetto2020making} and temperature scaling for distribution-shifted class priors~\cite{menon2021long}.
+
+\section{Method}
+
+\subsection{Step 1: Preprocessing, Augmentation, and Leakage-Free Splits}
+All $64 \times 64$ RGB inputs are resized via bicubic interpolation to $224 \times 224$ and normalized using each backbone's pretrained channel statistics (CLIP statistics for ViT encoders; ImageNet statistics $\mu=(0.485,0.456,0.406)$, $\sigma=(0.229,0.224,0.225)$ for ConvNeXt-Small). During training, we apply random horizontal flips ($p=0.5$), RandAugment~\cite{cubuk2020randaugment} (2 ops, magnitude 9), $L_2$ weight decay ($0.05$), label smoothing ($\epsilon=0.1$), and synchronized Mixup ($\alpha=0.2$) / CutMix ($\alpha=1.0$, $p_{\text{mix}}=0.5$)~\cite{yun2019cutmix}. Crucially, when blending two images $x_i, x_j$ with mixing coefficient $\lambda$, we apply the \emph{exact same} permutation, $\lambda$, and CutMix crop coordinates to both encoder inputs and both taxonomic target levels $(y^{\text{sup}}, y^{\text{sub}})$. Mixup/CutMix is turned off for the final 3 epochs so feature clusters settle cleanly before Stage 2 subspace estimation.
+
+Because the raw competition training set contains only seen classes, we construct leakage-free splits (seed 4776) via \texttt{data\_eval.py}:
+\begin{enumerate}
+    \item \textbf{Main open-set split (\texttt{main}):} 63 sub-classes are kept as seen ($3,548$ images in $\mathcal{D}_{\text{fit}}$; 10\% reserved in $\mathcal{D}_{\text{cal}}$ and 10\% in $\mathcal{D}_{\text{val}}$, i.e., 445 seen images each), while 12 disjoint sub-classes are held out as \texttt{novel} in $\mathcal{D}_{\text{cal}}$ (850 images) and another 12 separate sub-classes are held out as \texttt{novel} in $\mathcal{D}_{\text{val}}$ (1,000 images).
+    \item \textbf{Held-out super-class rotations (\texttt{coarse-\{bird,dog,reptile\}}):} An entire super-class (and all of its constituent sub-classes) is held out from $\mathcal{D}_{\text{fit}}$ and split evenly between $\mathcal{D}_{\text{cal}}$ and $\mathcal{D}_{\text{val}}$ with both super-class and sub-class relabeled to \texttt{novel}, allowing direct evaluation of super-class novelty detection and hierarchical coupling.
+\end{enumerate}
+
+\subsection{Step 2: Model Architectures and Stage 1 Training}
+Let $f_{\text{sup}}(x) \in \mathbb{R}^{d_1}$ and $f_{\text{sub}}(x) \in \mathbb{R}^{d_2}$ denote L2-normalized image features for the coarse and fine branches. We implement and compare three architectures:
+
+\textbf{Baseline / Ablation 1 (Linear Probe).} A frozen CLIP ViT-B/32 visual encoder feeds two linear heads $z^{\text{sup}} = W_{\text{sup}} f(x) + b_{\text{sup}}$ and $z^{\text{sub}} = W_{\text{sub}} f(x) + b_{\text{sub}}$, paired at inference with a softmax confidence threshold $\tau$ tuned on $\mathcal{D}_{\text{cal}}$.
+
+\textbf{Model V1 (Shared Backbone + Hierarchical Residual Adapters).} A single CLIP backbone (ViT-B/32 frozen, or ViT-B/16 fine-tuned at a $10\times$ smaller backbone learning rate) extracts shared normalized features $f(x)$. Each residual adapter applies a GELU bottleneck projection with learnable residual scale $\gamma$:
+\begin{equation}
+\mathcal{A}(u) = u + \gamma \, W_{\text{up}}\,\text{GELU}(W_{\text{down}} u), \qquad W_{\text{down}} \in \mathbb{R}^{b \times d},\; W_{\text{up}} \in \mathbb{R}^{d \times b},\; b=64.
+\end{equation}
+The coarse branch computes $h_{\text{sup}} = \mathcal{A}_{\text{sup}}(f(x))$ and $z^{\text{sup}} = W_{\text{sup}} h_{\text{sup}}$, then injects coarse context into the fine branch via $h_{\text{sub}} = \mathcal{A}_{\text{sub}}\!\left(f(x) + W_{s\to f} h_{\text{sup}}\right)$ and $z^{\text{sub}} = W_{\text{sub}} h_{\text{sub}}$.
+
+\textbf{Model V2 (Decoupled Dual-Encoder).} To prevent coarse and fine gradients from interfering in a shared feature space, Model V2 trains two separate encoders:
+\begin{itemize}
+    \item \emph{Super-class branch:} CLIP ViT-B/32 visual encoder with a standard linear head $z^{\text{sup}} = W_{\text{sup}} f_{\text{clip}}(x) + b_{\text{sup}}$.
+    \item \emph{Sub-class branch:} ConvNeXt-Small feature extractor (768-dim after \texttt{LayerNorm2d} + \texttt{Flatten}) with a normalized cosine-similarity head (\texttt{CosineHead}) scaled by $s = 20.0$:
+    \begin{equation}
+    z_k^{\text{sub}}(x) = s \cdot \frac{f_{\text{cnn}}(x)^\top w_k}{\|f_{\text{cnn}}(x)\|_2 \, \|w_k\|_2}, \qquad k \in \{1,\dots,K_{\text{sub}}\},
+    \end{equation}
+    ensuring rare sub-classes are not dominated by weight-norm imbalance.
+\end{itemize}
+Both V1 (\texttt{ViT-B-16}) and V2 optimize parameters with AdamW using differential learning rates: $\eta_{\text{head}} = 5\times 10^{-4}$ on new heads/adapters and $\eta_{\text{backbone}} = 0.1\,\eta_{\text{head}} = 5\times 10^{-5}$ ($10\times$ smaller) on the pretrained visual backbones (keeping the unused CLIP text tower frozen), optionally annealed with cosine decay for 20 epochs.
+
+\textbf{Stage 1 Objective.} On $\mathcal{D}_{\text{fit}}$, we minimize:
+\begin{equation}
+\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{CE}}^{\text{sup}} + \lambda_1 \mathcal{L}_{\text{CE}}^{\text{sub}} + \lambda_2 \mathcal{L}_{\text{hier}},
+\label{eq:total_loss}
+\end{equation}
+where $\mathcal{L}_{\text{CE}}^{\text{sup}}$ and $\mathcal{L}_{\text{CE}}^{\text{sub}}$ are label-smoothed cross-entropy losses ($\lambda_1=1.0$). Let $p^{\text{sup}} = \text{softmax}(z^{\text{sup}})$, $p^{\text{sub}} = \text{softmax}(z^{\text{sub}})$, and $\mathcal{G}(c)$ denote the set of seen sub-classes belonging to super-class $c$. The hierarchical consistency loss $\mathcal{L}_{\text{hier}}$ penalizes KL divergence between aggregated sub-class probability mass $p^{\text{agg}}_c = \sum_{k \in \mathcal{G}(c)} p^{\text{sub}}_k$ and $p^{\text{sup}}_c$:
+\begin{equation}
+\mathcal{L}_{\text{hier}} = \mathrm{KL}\!\left(\tilde{p}^{\text{agg}} \,\|\, p^{\text{sup}}\right), \qquad \tilde{p}^{\text{agg}}_c = \frac{\max(p^{\text{agg}}_c, 10^{-8})}{\sum_{c'} \max(p^{\text{agg}}_{c'}, 10^{-8})}.
+\end{equation}
+Setting $\lambda_2 = 0$ (\texttt{no\_hier}) preserves pure gradient decoupling during Stage 1, whereas $\lambda_2 = 0.5$ (\texttt{hier}) enforces taxonomic consistency during training.
+
+\subsection{Step 3: Stage 2 Open-Set Calibration and Hierarchical Inference}
+After Stage 1, we freeze all encoders and heads. For each task $t \in \{\text{sup}, \text{sub}\}$, we extract seen training features $F_{\text{fit}}^{(t)} \in \mathbb{R}^{N_{\text{fit}} \times d_t}$ on $\mathcal{D}_{\text{fit}}$ and compute the top-$m$ principal subspace ($m=64$) via SVD of the centered features, yielding mean $\mu_t$ and orthonormal basis $U_t \in \mathbb{R}^{d_t \times m}$. Given any image with logits $z^{(t)}$ and feature $f^{(t)}$, we compute two complementary novelty signals:
+\begin{equation}
+E^{(t)}(x) = -\log \sum_{k=1}^{K_t} \exp\!\left(z^{(t)}_k(x)\right), \qquad
+r^{(t)}(x) = \left\| (f^{(t)}(x) - \mu_t) - U_t U_t^\top (f^{(t)}(x) - \mu_t) \right\|_2.
+\end{equation}
+On $\mathcal{D}_{\text{cal}}$, we standardize both signals $(\hat{E}^{(t)}, \hat{r}^{(t)})$ using their calibration mean and standard deviation, and optimize scalar parameters $(w_e^{(t)}, w_r^{(t)}, b^{(t)}, \log T_t)$ via 500 steps of Adam ($\text{lr}=0.05$) to minimize NLL over all $K_t + 1$ classes (including \texttt{novel}):
+\begin{equation}
+\ell_{\text{nov}}^{(t)}(x) = w_e^{(t)} \hat{E}^{(t)}(x) + w_r^{(t)} \hat{r}^{(t)}(x) + b^{(t)}, \qquad
+p^{(t)}(x) = \mathrm{Softmax}\!\left(\left[\frac{z^{(t)}(x)}{T_t},\; \ell_{\text{nov}}^{(t)}(x)\right]\right),
+\end{equation}
+where $T_t = \mathrm{clamp}(\exp(\log T_t), 0.05, 20.0)$. For \textbf{Model V2}, PCA subspaces $(\mu_{\text{sup}}, U_{\text{sup}})$ and $(\mu_{\text{sub}}, U_{\text{sub}})$ are fit independently on the 512-d CLIP features and 768-d ConvNeXt-Small features.
+
+\textbf{Hierarchical Novelty Coupling (Stage 3).} Let $q_{\text{nov}} = p^{\text{sup}}_{\text{nov}}(x)$ denote the calibrated probability of a novel super-class. Whenever an image belongs to a novel super-class, its sub-class must also be novel; we therefore transfer $q_{\text{nov}}$ into the sub-class distribution via:
+\begin{equation}
+\tilde{p}^{\text{sub}}_k = (1 - q_{\text{nov}})\, p^{\text{sub}}_k \quad (k \le K_{\text{sub}}), \qquad
+\tilde{p}^{\text{sub}}_{\text{nov}} = q_{\text{nov}} + (1 - q_{\text{nov}})\, p^{\text{sub}}_{\text{nov}}.
+\label{eq:couple}
+\end{equation}
+
+\begin{proposition}[Simplex Preservation and Seen/Novel Coupling Trade-off]
+For any valid distributions $p^{\text{sup}} \in \Delta^{K_{\text{sup}}}$ and $p^{\text{sub}} \in \Delta^{K_{\text{sub}}}$, Eq.~\eqref{eq:couple} yields a valid probability distribution $\tilde{p}^{\text{sub}} \in \Delta^{K_{\text{sub}}}$ summing to $1$, monotonically increasing novel sub-class recall ($\tilde{p}^{\text{sub}}_{\text{nov}} \ge p^{\text{sub}}_{\text{nov}}$), while attenuating seen sub-class confidence by $(1 - q_{\text{nov}})$. Consequently, coupling improves sub-class novel accuracy whenever true novel super-classes receive high $q_{\text{nov}}$, but incurs a bounded seen-class penalty proportional to the super-class false-novel rate $\mathbb{E}_{x \in \text{seen}}[q_{\text{nov}}(x)]$.
+\end{proposition}
+
+\textbf{Cross-Model Alignment for Full 87-Class Test Inference.} When training a final model $M_{\text{full}}$ on all 87 seen sub-classes in $\mathcal{D}_{\text{train}}$ (leaving no held-out calibration split), applying raw buffer statistics $(\mu_E, \sigma_E, \mu_R, \sigma_R)$ from $M_{\text{src}}$ (\texttt{v2\_aug} or \texttt{v2\_coarse\_bird}) causes scale mismatch because logit norms and PCA residual norms differ across checkpoints and class counts ($K_{\text{sub}}=87$ vs.\ $63$, $K_{\text{sup}}=3$ vs.\ $2$). We resolve this by z-scoring $M_{\text{full}}$'s signals against its own seen $\mathcal{D}_{\text{fit}}$ statistics and mapping them---along with the mean max-logit ratio $\mu_{\text{max}}^{\text{src}}/\mu_{\text{max}}^{\text{full}}$---into $M_{\text{src}}$'s seen-anchored coordinate frame before applying the learned calibrators.
+
+\begin{algorithm}[t]
+\caption{End-to-End Hierarchical Training, Open-Set Calibration, and Inference}
+\label{alg:pipeline}
+\begin{algorithmic}[1]
+\STATE \textbf{Partition:} Split $\mathcal{D}_{\text{train}}$ into disjoint $\mathcal{D}_{\text{fit}}$ (seen), $\mathcal{D}_{\text{cal}}$ (seen + held-out novel), and $\mathcal{D}_{\text{val}}$ (locked), plus held-out super-class rotations.
+\STATE \textbf{Stage 1 (Training on $\mathcal{D}_{\text{fit}}$):} Train V1 / V2 for 20 epochs using Eq.~\eqref{eq:total_loss}, RandAugment, and synchronized Mixup/CutMix; disable Mixup/CutMix in final 3 epochs.
+\STATE \textbf{PCA Subspace:} Extract $\mathcal{D}_{\text{fit}}$ features and compute $(\mu_t, U_t)$ via rank-64 SVD for each branch $t \in \{\text{sup}, \text{sub}\}$.
+\STATE \textbf{Stage 2 (Calibration on $\mathcal{D}_{\text{cal}}$):} Freeze backbones/heads; fit $(w_e^{(t)}, w_r^{(t)}, b^{(t)}, \log T_t)$ on $(\hat{E}^{(t)}, \hat{r}^{(t)})$ to minimize $(K_t+1)$-way NLL.
+\STATE \textbf{Stage 3 (Inference on $\mathcal{D}_{\text{val}}, \mathcal{D}_{\text{test}}$):} Compute $p^{\text{sup}}$ and $p^{\text{sub}}$, apply hierarchical novelty coupling via Eq.~\eqref{eq:couple}, and output final predictions.
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experimental Setup}
+\textbf{Datasets and Splits.} We evaluate on the 6,288 labeled training images across 87 sub-classes and 3 super-classes:
+(i) \texttt{main} split ($\mathcal{D}_{\text{fit}}=3,548$ across 63 sub-classes; $\mathcal{D}_{\text{cal}}=1,295$ with 445 seen / 850 novel across 12 held-out sub-classes; $\mathcal{D}_{\text{val}}=1,445$ with 445 seen / 1,000 novel across 12 disjoint sub-classes);
+(ii) three coarse hold-out rotations: \texttt{coarse-bird} ($\mathcal{D}_{\text{cal}}=1,800$, $\mathcal{D}_{\text{val}}=1,900$), \texttt{coarse-dog} ($\mathcal{D}_{\text{cal}}=1,927$, $\mathcal{D}_{\text{val}}=2,042$), and \texttt{coarse-reptile} ($\mathcal{D}_{\text{cal}}=1,992$, $\mathcal{D}_{\text{val}}=2,107$); and
+(iii) \texttt{full} training (all 6,288 images, 87 sub-classes) for unlabeled inference on the 11,180 images in $\mathcal{D}_{\text{test}}$.
+
+\textbf{Training Protocol.} All models train for 20 epochs (batch size 64, weight decay $0.05$, label smoothing $0.1$, CUDA AMP). Linear Probe and frozen V1 (\texttt{ViT-B-32}) use $\eta = 10^{-3}$. Fine-tuned V1 (\texttt{ViT-B-16}) and all Model V2 variants use $\eta_{\text{head}} = 5\times 10^{-4}$ and $\eta_{\text{backbone}} = 5\times 10^{-5}$ ($10\times$ smaller), with cosine annealing in V2. Calibration uses $\text{pca\_dim}=64$ and 500 Adam steps.
+
+\textbf{Metrics.} Following the competition specification, we report Categorical Cross-Entropy (CE $\downarrow$) and Classification Accuracy (All / Seen / Novel $\uparrow$) for both super-class and sub-class predictions.
+
+\section{Results and Ablation Studies}
+
+\subsection{Main Open-Set Validation Benchmark (Table~\ref{tab:main_results})}
+Table~\ref{tab:main_results} summarizes our progression against the official CLIP/B-32 baseline and planned ablations on \texttt{main} ($\mathcal{D}_{\text{val}}$).
+
+\begin{table}[t]
+\centering
+\caption{Evaluation on \texttt{main} ($\mathcal{D}_{\text{val}}$) vs.\ Official Baseline. Note that \texttt{main} contains only seen super-classes in $\mathcal{D}_{\text{val}}$ (novel super-class evaluation is reported in Table~\ref{tab:coarse}).}
+\label{tab:main_results}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model / Ablation Variant} & \textbf{Super CE $\downarrow$} & \textbf{Sub CE $\downarrow$} & \textbf{Super Acc (All/Seen)} & \textbf{Sub Acc (All / Seen / Novel)} \\
+\midrule
+Official Baseline (CLIP/B-32) & 1.36 & 4.44 & 80.42\% / 99.14\% & 13.10\% / 60.75\% / 0.24\% \\
+Ablation 1: Linear Probe + Tau Sweep & 0.1330 & 9.9645 & 99.72\% / 99.72\% & 71.21\% / 28.54\% / 90.20\% \\
+Linear Probe + Energy+PCA & 0.0114 & 0.8402 & 99.72\% / 99.72\% & 68.86\% / 42.25\% / 80.70\% \\
+\midrule
+Model V1 (frozen B-32, \texttt{no\_hier}) + Energy+PCA & 0.0090 & 0.4754 & 99.72\% / 99.72\% & 81.87\% / 60.00\% / 91.60\% \\
+Model V1 (frozen B-32, \texttt{hier}, \texttt{nomix}) + Energy+PCA & 0.0071 & 0.4596 & 99.72\% / 99.72\% & 84.01\% / 52.58\% / 98.00\% \\
+Model V1 (frozen B-32, \texttt{hier}) + Energy+PCA & \textbf{0.0069} & 0.5345 & \textbf{99.86\% / 99.86\%} & 81.25\% / 49.89\% / 95.20\% \\
+Model V1 (ViT-B/16 10$\times$ LR, \texttt{hier}) + Energy+PCA & 0.0395 & 0.4112 & 98.96\% / 98.96\% & 85.54\% / 74.61\% / 90.40\% \\
+\midrule
+Model V2 (\texttt{hier}) + Energy only & 0.0098 & 0.3172 & 99.65\% / 99.65\% & 88.51\% / 86.97\% / 89.20\% \\
+Model V2 (\texttt{hier}, \texttt{nomix}) + Energy+PCA & 0.0277 & 0.2311 & 99.24\% / 99.24\% & 92.53\% / 87.42\% / 94.80\% \\
+Model V2 (\texttt{hier}) + Energy+PCA & 0.0099 & 0.2316 & 99.65\% / 99.65\% & 91.76\% / 85.17\% / 94.70\% \\
+\textbf{Model V2 (\texttt{no\_hier}, decoupled) + Energy+PCA} & 0.0080 & \textbf{0.1872} & 99.65\% / 99.65\% & \textbf{94.33\% / 88.54\% / 96.90\%} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Stage 2 Calibration vs.\ Confidence Thresholding (Ablation i).} Simple thresholding ($\tau=0.20$ on Linear Probe) yields 9.9645 Sub CE (and uncalibrated V2 at $\tau=0.05$ yields 23.95 Sub CE with 0\% novel accuracy). Stage 2 calibration drops Sub CE by $11.8\times$ on Linear Probe (0.8402) and down to 0.1872 on V2.
+
+\textbf{Architecture Comparison (Ablation ii).} Upgrading V1 from frozen ViT-B/32 to fine-tuned ViT-B/16 ($10\times$ smaller backbone LR) improves Sub CE ($0.5345 \to 0.4112$) and lifts seen sub-class accuracy by $+24.7$ percentage points ($49.89\% \to 74.61\%$). However, \textbf{Model V2} cuts Sub CE by more than half again ($0.4112 \to 0.1872$) and reaches 94.33\% overall sub-class accuracy, demonstrating the strength of ConvNeXt-Small + \texttt{CosineHead} for fine-grained open-set separation.
+
+\textbf{Gradient Decoupling vs.\ $\mathcal{L}_{\text{hier}}$ and Mixup (Ablation iv).} Crucially, Model V2 trained \emph{without} $\mathcal{L}_{\text{hier}}$ (\texttt{no\_hier}: 0.1872 Sub CE, 94.33\% acc) beats V2 trained \emph{with} $\mathcal{L}_{\text{hier}}$ (\texttt{hier}: 0.2316 Sub CE, 91.76\% acc). This empirically validates our hypothesis that coarse and fine gradients conflict when coupled during optimization. Meanwhile, comparing V2 \texttt{hier} against \texttt{hier\_nomix} shows that Mixup/CutMix reduces Super CE nearly $3\times$ ($0.0277 \to 0.0099$) while maintaining Sub CE ($0.2316$ vs.\ $0.2311$).
+
+\subsection{Held-Out Super-Class Rotations and Coupling (Table~\ref{tab:coarse})}
+On \texttt{main}, all super-classes in $\mathcal{D}_{\text{val}}$ are seen, so hierarchical novelty coupling has negligible effect ($0.2316$ vs.\ $0.2315$ Sub CE on V2). Table~\ref{tab:coarse} evaluates all three held-out super-class rotations where super-class \texttt{novel} accuracy is explicitly tested.
+
+\begin{table}[t]
+\centering
+\caption{Held-out super-class rotations ($\mathcal{D}_{\text{val}}$) evaluating super-class \texttt{novel} detection, \texttt{energy} vs.\ \texttt{energy\_pca}, and hierarchical novelty coupling (\texttt{coupled} vs.\ \texttt{nocouple}).}
+\label{tab:coarse}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Hold-Out Split} & \textbf{Model / Mode} & \textbf{Super CE $\downarrow$} & \textbf{Super Acc (All/Seen/Nov)} & \textbf{Sub CE $\downarrow$} & \textbf{Sub Acc (All/Seen/Nov)} \\
+\midrule
+\texttt{coarse-bird} & V1 (ViT-B/16, \texttt{energy}, coupled) & 0.1790 & 93.47\% / 96.31\% / 90.49\% & 0.3166 & 85.68\% / 21.54\% / 98.92\% \\
+\texttt{coarse-bird} & V1 (ViT-B/16, \texttt{energy\_pca}, coupled) & \textbf{0.1318} & \textbf{94.74\% / 97.13\% / 92.22\%} & 0.2458 & 93.89\% / 74.77\% / 97.84\% \\
+\texttt{coarse-bird} & V1 (ViT-B/16, \texttt{energy\_pca}, nocouple) & 0.1318 & 94.74\% / 97.13\% / 92.22\% & 0.2502 & 93.63\% / 75.08\% / 97.46\% \\
+\midrule
+\texttt{coarse-bird} & V2 (\texttt{energy}, coupled) & 0.3721 & 85.89\% / 98.56\% / 72.54\% & 0.2224 & 91.58\% / 57.23\% / 98.67\% \\
+\texttt{coarse-bird} & V2 (\texttt{energy\_pca}, coupled) & 0.1592 & 93.79\% / 95.38\% / 92.11\% & 0.1902 & 94.16\% / 75.08\% / \textbf{98.10\%} \\
+\texttt{coarse-bird} & V2 (\texttt{energy\_pca}, nocouple) & 0.1592 & 93.79\% / 95.38\% / 92.11\% & \textbf{0.1677} & \textbf{94.89\% / 82.77\%} / 97.40\% \\
+\midrule
+\texttt{coarse-dog} & V2 (\texttt{energy}, coupled) & 0.2270 & 92.56\% / 95.16\% / 90.10\% & 0.1631 & 94.61\% / 76.90\% / 97.55\% \\
+\texttt{coarse-dog} & V2 (\texttt{energy\_pca}, coupled) & \textbf{0.1466} & \textbf{94.61\% / 94.46\% / 94.76\%} & 0.1444 & 95.69\% / 85.17\% / \textbf{97.43\%} \\
+\texttt{coarse-dog} & V2 (\texttt{energy\_pca}, nocouple) & 0.1466 & 94.61\% / 94.46\% / 94.76\% & \textbf{0.1420} & \textbf{96.03\% / 88.28\%} / 97.32\% \\
+\midrule
+\texttt{coarse-reptile} & V2 (\texttt{energy}, coupled) & 0.5355 & 75.23\% / 93.07\% / 61.32\% & 0.1561 & 87.94\% / 7.64\% / 100.0\% \\
+\texttt{coarse-reptile} & V2 (\texttt{energy\_pca}, coupled) & \textbf{0.4044} & \textbf{83.72\% / 87.22\% / 81.00\%} & 0.1258 & 96.87\% / 78.18\% / \textbf{99.67\%} \\
+\texttt{coarse-reptile} & V2 (\texttt{energy\_pca}, nocouple) & 0.4044 & 83.72\% / 87.22\% / 81.00\% & \textbf{0.0994} & \textbf{98.10\% / 93.82\%} / 98.74\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{PCA Feature Residual Norm (Ablation iii).} Adding PCA residuals yields dramatic improvements on super-class OOD detection: on \texttt{coarse-bird} V2, novel super-class accuracy jumps by $+19.57$ percentage points ($72.54\% \to 92.11\%$); on \texttt{coarse-reptile} V2, it jumps by $+19.68$ percentage points ($61.32\% \to 81.00\%$) and rescues seen sub-class accuracy under coupling from $7.64\%$ to $78.18\%$.
+
+\textbf{Impact of Hierarchical Coupling (Ablation v).} Confirming Proposition~1, coupling consistently boosts \texttt{Sub Novel} accuracy across every split ($97.40\% \to 98.10\%$ on \texttt{bird}, $97.32\% \to 97.43\%$ on \texttt{dog}, $98.74\% \to 99.67\%$ on \texttt{reptile}, and $97.46\% \to 97.84\%$ for V1 on \texttt{bird}), at the cost of lowering \texttt{Sub Seen} accuracy whenever $q_{\text{nov}}$ leaks onto seen super-classes (most visible on \texttt{coarse-reptile}, where seen super accuracy is 87.22\% and seen sub accuracy drops from 93.82\% to 78.18\%).
+
+\subsection{Full 87-Class Competition Test Inference}
+Training V2 on all 6,288 images across all 87 sub-classes and applying raw calibrator buffers from \texttt{v2\_coarse\_bird} initially collapsed to 100\% \texttt{novel} predictions ($q_{\text{nov}} = 0.999999$) due to cross-model logit and residual scale shift. After applying our seen-anchored alignment in \texttt{run\_test\_fix\_colab.py}, sanity evaluation on the 6,288 seen $\mathcal{D}_{\text{fit}}$ images recovered \textbf{98.25\%} super-class accuracy (1.75\% false novel) and \textbf{94.42\%} sub-class accuracy (5.58\% false novel). Across the 11,180 competition test images, the model predicts \textbf{32.35\%} super-class \texttt{novel} and \textbf{74.59\%} sub-class \texttt{novel}, closely aligning with the true test distribution implied by the official baseline's seen/novel/overall accuracy breakdown ($\approx 28.3\%$ super-novel, $\approx 78.8\%$ sub-novel).
+
+\section{Discussion: Strengths, Weaknesses, and Future Work}
+\textbf{Strengths.} (1) Decoupling CLIP (coarse) and ConvNeXt-Small + \texttt{CosineHead} (fine) avoids gradient interference and improves sub-class CE by $>23\times$ over the baseline. (2) Combining logit energy with PCA subspace residuals captures both classifier uncertainty and off-manifold feature deviations, proving decisive on held-out super-classes. (3) The pipeline runs cleanly end-to-end on $64 \times 64$ upscaled inputs with strong robustness to shifted priors.
+
+\textbf{Weaknesses and Failure Modes.} (1) \emph{Coarse visual heterogeneity:} \texttt{coarse-reptile} is markedly harder than \texttt{bird} or \texttt{dog} (81.00\% vs.\ 92.11\%--94.76\% novel super accuracy) because \texttt{reptile} encompasses visually diverse taxa (amphibians, turtles, snakes, crocodilians, and lizards), overlapping visually with aquatic birds and other classes. (2) \emph{V1 vs.\ V2 super-class capacity:} V1 with ViT-B/16 outperformed V2's ViT-B/32 on \texttt{coarse-bird} super-class CE ($0.1318$ vs.\ $0.1592$), suggesting that pairing ViT-B/16 (super) with ConvNeXt-Small (sub) would further strengthen V2. (3) \emph{Coupling sensitivity:} Eq.~\eqref{eq:couple} amplifies any super-class false-novel leakage into sub-class errors; gating coupling by an entropy or confidence margin on $q_{\text{nov}}$ is a promising next step. (4) \emph{Calibration prior transfer:} When calibrating a full 87-class model without a held-out calibration split, synthetic OOD mixing or temperature-matched cross-validation folds could further refine calibration priors over seen-anchored rescaling.
+
+\section{Conclusion and Team Contributions}
+We presented a hierarchical transfer learning and open-set calibration framework for fine-grained classification under distribution shift and novel categories. Our experiments validate each component of the design: differential backbone fine-tuning, dual-encoder decoupling, Mixup/CutMix regularization, PCA feature residual + energy calibration, and hierarchical novelty coupling, achieving \textbf{0.1872} Sub CE and \textbf{94.33\%} sub-class accuracy on $\mathcal{D}_{\text{val}}$ and strong super-class novelty detection across all three coarse hold-out rotations.
+
+\textbf{Team Contributions} (all three authors contributed equally to the project):
+\begin{itemize}
+    \item \textbf{Manav Munjal (\texttt{mm6840}):} Competition dataset exploration and preprocessing pipeline, baseline CNN and Linear Probe ($\tau$-sweep) benchmarking, data augmentation and Mixup/CutMix ablation analysis, evaluation of calibration modes (\texttt{energy} vs.\ \texttt{energy\_pca}) and hierarchical coupling, and final report synthesis.
+    \item \textbf{Sreenivas Karthik Bandi (\texttt{sb5181}):} Designed and implemented Model V2 (Decoupled Dual-Encoder pairing CLIP ViT-B/32 with ConvNeXt-Small + normalized \texttt{CosineHead}), $10\times$ differential LR backbone fine-tuning, synchronized dual-encoder Mixup/CutMix, and V2 integration into Stage 2 calibration; built the reproducible Colab GPU training and Drive-checkpointing pipeline; executed all three held-out super-class rotations (\texttt{bird}, \texttt{dog}, \texttt{reptile}) and coupling ablations; and diagnosed and resolved the cross-model calibration scale shift for full 87-class inference on the 11,180 test images.
+    \item \textbf{Ananya Kapoor (\texttt{ak5447}):} Leakage-free splitting and scoring framework (\texttt{data\_eval.py}), Model V1 (Shared Backbone with Hierarchical Residual Adapters and $\mathcal{L}_{\text{hier}}$), V1 differential LR and backbone experiments, Stage 2 Energy + PCA residual calibration framework (\texttt{calibrate.py}), and checkpointing/experiment tracking.
+\end{itemize}
+
+\begin{thebibliography}{12}
+\bibitem{bendale2016towards} Bendale, A., \& Boult, T. E. (2016). Towards open set deep networks. In \emph{CVPR} (pp.\ 1563--1572).
+\bibitem{bertinetto2020making} Bertinetto, L., Mueller, R., Tertikas, K., Samangooei, S., \& Lord, N. A. (2020). Making better mistakes: Leveraging class hierarchies with deep networks. In \emph{CVPR} (pp.\ 12506--12515).
+\bibitem{gao2024clip} Gao, P., et al.\ (2024). CLIP-Adapter: Better vision-language models with feature adapters. \emph{IJCV}, 132(2), 581--595.
+\bibitem{hendrycks2017baseline} Hendrycks, D., \& Gimpel, K. (2017). A baseline for detecting misclassified and out-of-distribution examples in neural networks. In \emph{ICLR}.
+\bibitem{houlsby2019parameter} Houlsby, N., et al.\ (2019). Parameter-efficient transfer learning for NLP. In \emph{ICML} (pp.\ 2790--2799).
+\bibitem{lee2018simple} Lee, K., Lee, K., Lee, H., \& Shin, J. (2018). A simple unified framework for detecting out-of-distribution samples and adversarial attacks. In \emph{NeurIPS}, 31.
+\bibitem{liu2020energy} Liu, W., Wang, X., Owens, J., \& Li, Y. (2020). Energy-based out-of-distribution detection. In \emph{NeurIPS}, 33, 21464--21475.
+\bibitem{menon2021long} Menon, A. K., et al.\ (2021). Long-tail learning via logit adjustment. In \emph{ICLR}.
+\bibitem{radford2021learning} Radford, A., et al.\ (2021). Learning transferable visual models from natural language supervision. In \emph{ICML} (pp.\ 8748--8763).
+\bibitem{wang2022vim} Wang, H., Li, Z., Feng, L., \& Zhang, W. (2022). ViM: Out-of-distribution with virtual-logit matching. In \emph{CVPR} (pp.\ 4921--4930).
+\bibitem{liu2022convnet} Liu, Z., Mao, H., Wu, C.-Y., Feichtenhofer, C., Darrell, T., \& Xie, S. (2022). A ConvNet for the 2020s. In \emph{CVPR} (pp.\ 11976--11986).
+\bibitem{cubuk2020randaugment} Cubuk, E. D., Zoph, B., Shlens, J., \& Le, Q. V. (2020). RandAugment: Practical automated data augmentation with a reduced search space. In \emph{CVPR Workshops}.
+\bibitem{yun2019cutmix} Yun, S., Han, D., Oh, S. J., Chun, S., Choe, J., \& Yoo, Y. (2019). CutMix: Regularization strategy to train strong classifiers with localizable features. In \emph{ICCV} (pp.\ 6023--6032).
+\end{thebibliography}
+
+\end{document}
