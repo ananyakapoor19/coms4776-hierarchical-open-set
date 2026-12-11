@@ -1,0 +1,13 @@
+{
+  "n_test_images": 11180,
+  "fit_super_acc": 0.9825063613231552,
+  "fit_sub_acc": 0.9441793893129771,
+  "fit_super_novel_frac": 0.017493638676844784,
+  "fit_sub_novel_frac": 0.055820610687022904,
+  "super_novel_pred_frac": 0.3235241502683363,
+  "sub_novel_pred_frac": 0.7458855098389983,
+  "mean_super_q_nov": 0.37120747566223145,
+  "mean_sub_p_nov": 0.7504703998565674,
+  "jsonl_path": "runs/test_submission/test_predictions.jsonl",
+  "csv_path": "runs/test_submission/test_predictions.csv"
+}
