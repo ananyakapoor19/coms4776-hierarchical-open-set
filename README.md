@@ -6,12 +6,10 @@ Hierarchical open-set classification for bird / dog / reptile.
 
 ```
 data/           # CSVs, zips, splits, extracted images
-src/            # training, scoring, calibration scripts
-results/        # tracked metrics by model
-  linear_probe/
-  v1/
+src/            # training, scoring, calibration, and test-inference scripts
+results/        # tracked metrics by model (linear_probe, v1, v2, coarse, table1_summary.csv)
 runs/           # local checkpoints and predictions (gitignored)
-notebooks/      # exploratory notebooks
+notebooks/      # exploratory and Colab runner notebooks
 docs/           # local PDFs (gitignored)
 ```
 
@@ -70,17 +68,29 @@ python src/train_linear_probe.py --epochs 20 --output-dir runs/linear_probe_e20 
 python src/tune_tau.py --checkpoint runs/linear_probe_e20/linear_probe.pt --output-dir runs/linear_probe_e20
 
 python src/train_v1.py --epochs 20 --output-dir runs/v1_e20 --tau 0.05
+# Proposal-exact V1 (ViT-B-16 + 10x smaller backbone LR):
+python src/train_v1.py --model ViT-B-16 --epochs 20 --lr 5e-4 --backbone-lr-mult 0.1 --output-dir runs/v1_vitb16_ft
 # Mixup off ablation (optional):
 python src/train_v1.py --epochs 20 --output-dir runs/v1_e20_nomix --variants hier --mixup 0 --cutmix 0
+
+# Model V2 (Decoupled Dual-Encoder: CLIP ViT-B/32 super + ConvNeXt-Small sub CosineHead):
+python src/train_v2.py --epochs 20 --lr 5e-4 --backbone-lr-mult 0.1 --cosine-lr --output-dir runs/v2_aug
 ```
 
 ## Calibration (Stage 2)
 
-Fits energy-only and energy+PCA residual novel logits (proposal ablation), with hierarchy coupling by default:
+Fits energy-only and energy+PCA residual novel logits (proposal ablation), with hierarchy coupling by default (supports `linear_probe`, `v1`, and `v2` checkpoints):
 
 ```sh
 python src/calibrate.py \
-  --checkpoint runs/v1_e20/hier/v1.pt \
-  --output-dir runs/v1_e20/hier/calibrated \
+  --checkpoint runs/v2_aug/no_hier/v2.pt \
+  --output-dir runs/v2_aug/no_hier/calibrated \
   --score-mode energy energy_pca
 ```
+
+## Full 87-Subclass Test Inference & Colab Notebooks
+
+To reproduce all experiments (including coarse hold-out rotations and full 87-subclass inference on `test_images.zip`) on Google Colab GPU, see:
+- `notebooks/end_to_end_pipeline_colab.ipynb` (end-to-end training, calibration, coarse rotations, Table 1 summary, and test submission)
+- `notebooks/model_v2_colab.ipynb` (Model V2 + evaluation notebook)
+- `src/run_test_fix_colab.py` (aligned 87-subclass test inference using saved `v2_full`, `v2_aug`, and `v2_coarse_bird` checkpoints)
