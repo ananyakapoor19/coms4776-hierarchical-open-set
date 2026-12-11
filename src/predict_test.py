@@ -105,37 +105,141 @@ def _sort_test_images(test_dir: Path) -> list[Path]:
     return sorted(paths, key=lambda p: (0, int(p.stem)) if p.stem.isdigit() else (1, p.name))
 
 
-def predict_test(args) -> None:
-    device = pick_device()
-    labels = json.loads((args.splits_dir / "labels.json").read_text())
-    super_seen, sub_seen = seen_labels(labels)
-    model, preprocess, _, kind = load_model(args.checkpoint, device)
+def _fit_stats(
+    logits: torch.Tensor,
+    features: torch.Tensor,
+    mean: torch.Tensor,
+    components: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    energy = energy_score(logits)
+    res = residual_norm(features, mean, components)
+    max_logit = logits.max(dim=-1).values
+    return {
+        "e_mean": energy.mean(),
+        "e_std": energy.std().clamp_min(1e-6),
+        "r_mean": res.mean(),
+        "r_std": res.std().clamp_min(1e-6),
+        "max_logit_mean": max_logit.mean().clamp_min(1e-6),
+    }
 
+
+def _align_to_source(
+    logits: torch.Tensor,
+    energy: torch.Tensor,
+    residual: torch.Tensor,
+    target_stats: dict[str, torch.Tensor],
+    src_stats: dict[str, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if src_stats is None:
+        return logits, energy, residual
+    e_z = (energy - target_stats["e_mean"]) / target_stats["e_std"]
+    r_z = (residual - target_stats["r_mean"]) / target_stats["r_std"]
+    e_aligned = e_z * src_stats["e_std"] + src_stats["e_mean"]
+    r_aligned = r_z * src_stats["r_std"] + src_stats["r_mean"]
+    logit_scale = src_stats["max_logit_mean"] / target_stats["max_logit_mean"]
+    return logits * logit_scale, e_aligned, r_aligned
+
+
+def _encode_fit_split(
+    checkpoint: Path,
+    splits_dir: Path,
+    image_root: Path,
+    batch_size: int,
+    pca_dim: int,
+    device: torch.device,
+):
+    labels = json.loads((splits_dir / "labels.json").read_text())
+    super_seen, sub_seen = seen_labels(labels)
+    model, preprocess, _, kind = load_model(checkpoint, device)
     super_to_idx = {name: i for i, name in enumerate(super_seen)}
     sub_to_idx = {name: i for i, name in enumerate(sub_seen)}
     fit_rows = [
         row
-        for row in load_split_rows(args.splits_dir / "splits.csv", "fit")
+        for row in load_split_rows(splits_dir / "splits.csv", "fit")
         if row["super_label"] != NOVEL and row["sub_label"] != NOVEL
     ]
-
     if kind == "v2":
         clip_p, cnn_p = preprocess
-        fit_ds = DualImageDataset(fit_rows, args.image_root, clip_p, cnn_p, super_to_idx, sub_to_idx)
+        fit_ds = DualImageDataset(fit_rows, image_root, clip_p, cnn_p, super_to_idx, sub_to_idx)
     else:
-        fit_ds = SplitDataset(fit_rows, args.image_root, preprocess, super_to_idx, sub_to_idx)
-    fit_loader = DataLoader(fit_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
+        fit_ds = SplitDataset(fit_rows, image_root, preprocess, super_to_idx, sub_to_idx)
+    fit_loader = DataLoader(fit_ds, batch_size=batch_size, shuffle=False, num_workers=0)
     fit_out = collect_outputs(model, fit_loader, device, kind=kind)
-
     super_mean, super_components = fit_pca(
-        fit_out["super_features"], min(args.pca_dim, fit_out["super_features"].size(1))
+        fit_out["super_features"], min(pca_dim, fit_out["super_features"].size(1))
     )
     if kind == "v2":
         sub_mean, sub_components = fit_pca(
-            fit_out["sub_features"], min(args.pca_dim, fit_out["sub_features"].size(1))
+            fit_out["sub_features"], min(pca_dim, fit_out["sub_features"].size(1))
         )
     else:
         sub_mean, sub_components = super_mean, super_components
+    super_stats = _fit_stats(
+        fit_out["super_logits"], fit_out["super_features"], super_mean, super_components
+    )
+    sub_stats = _fit_stats(
+        fit_out["sub_logits"], fit_out["sub_features"], sub_mean, sub_components
+    )
+    return {
+        "labels": labels,
+        "model": model,
+        "preprocess": preprocess,
+        "kind": kind,
+        "fit_rows": fit_rows,
+        "fit_out": fit_out,
+        "super_mean": super_mean,
+        "super_components": super_components,
+        "sub_mean": sub_mean,
+        "sub_components": sub_components,
+        "super_stats": super_stats,
+        "sub_stats": sub_stats,
+    }
+
+
+def predict_test(args) -> None:
+    device = pick_device()
+    target = _encode_fit_split(
+        args.checkpoint,
+        args.splits_dir,
+        args.image_root,
+        args.batch_size,
+        args.pca_dim,
+        device,
+    )
+    labels = target["labels"]
+    model = target["model"]
+    preprocess = target["preprocess"]
+    kind = target["kind"]
+    fit_rows = target["fit_rows"]
+    fit_out = target["fit_out"]
+    super_mean, super_components = target["super_mean"], target["super_components"]
+    sub_mean, sub_components = target["sub_mean"], target["sub_components"]
+    target_super_stats = target["super_stats"]
+    target_sub_stats = target["sub_stats"]
+
+    src_sub_stats = None
+    if args.sub_source_checkpoint is not None:
+        src_sub = _encode_fit_split(
+            args.sub_source_checkpoint,
+            args.sub_source_splits_dir,
+            args.image_root,
+            args.batch_size,
+            args.pca_dim,
+            device,
+        )
+        src_sub_stats = src_sub["sub_stats"]
+
+    src_super_stats = None
+    if args.super_source_checkpoint is not None:
+        src_super = _encode_fit_split(
+            args.super_source_checkpoint,
+            args.super_source_splits_dir,
+            args.image_root,
+            args.batch_size,
+            args.pca_dim,
+            device,
+        )
+        src_super_stats = src_super["super_stats"]
 
     sub_cal_ckpt = torch.load(args.calibrator, map_location="cpu", weights_only=False)
     super_cal_ckpt = (
@@ -155,20 +259,36 @@ def predict_test(args) -> None:
         bool(sub_cal_ckpt.get("use_residual", True)),
     )
 
+    def _predict_probs(out):
+        res_super = residual_norm(out["super_features"], super_mean, super_components)
+        res_sub = residual_norm(out["sub_features"], sub_mean, sub_components)
+        e_super = energy_score(out["super_logits"])
+        e_sub = energy_score(out["sub_logits"])
+
+        s_logits, e_super_a, r_super_a = _align_to_source(
+            out["super_logits"], e_super, res_super, target_super_stats, src_super_stats
+        )
+        f_logits, e_sub_a, r_sub_a = _align_to_source(
+            out["sub_logits"], e_sub, res_sub, target_sub_stats, src_sub_stats
+        )
+        s_probs = apply_calibrator(super_cal, s_logits, e_super_a, r_super_a)
+        f_probs = apply_calibrator(sub_cal, f_logits, e_sub_a, r_sub_a)
+        if not args.no_hierarchy_couple:
+            f_probs = couple_hierarchy(s_probs, f_probs)
+        return s_probs, f_probs
+
+    # Sanity check on target model's seen fit split.
+    fit_super_probs, fit_sub_probs = _predict_probs(fit_out)
+    fit_super_preds = fit_super_probs.argmax(dim=-1).tolist()
+    fit_sub_preds = fit_sub_probs.argmax(dim=-1).tolist()
+    fit_super_gt = [labels["super"].index(row["super_label"]) for row in fit_rows]
+    fit_sub_gt = [labels["sub"].index(row["sub_label"]) for row in fit_rows]
+
     test_paths = _sort_test_images(args.test_dir)
     test_ds = TestImageDataset(test_paths, preprocess, is_dual=(kind == "v2"))
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
     test_out = collect_outputs(model, test_loader, device, kind=kind)
-
-    res_super = residual_norm(test_out["super_features"], super_mean, super_components)
-    res_sub = residual_norm(test_out["sub_features"], sub_mean, sub_components)
-    e_super = energy_score(test_out["super_logits"])
-    e_sub = energy_score(test_out["sub_logits"])
-
-    super_probs = apply_calibrator(super_cal, test_out["super_logits"], e_super, res_super)
-    sub_probs = apply_calibrator(sub_cal, test_out["sub_logits"], e_sub, res_sub)
-    if not args.no_hierarchy_couple:
-        sub_probs = couple_hierarchy(super_probs, sub_probs)
+    super_probs, sub_probs = _predict_probs(test_out)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = args.output_dir / "test_predictions.jsonl"
@@ -199,6 +319,10 @@ def predict_test(args) -> None:
     novel_sub_idx = labels["sub"].index(NOVEL)
     summary = {
         "n_test_images": len(test_paths),
+        "fit_super_acc": sum(p == y for p, y in zip(fit_super_preds, fit_super_gt)) / len(fit_super_gt),
+        "fit_sub_acc": sum(p == y for p, y in zip(fit_sub_preds, fit_sub_gt)) / len(fit_sub_gt),
+        "fit_super_novel_frac": sum(i == novel_super_idx for i in fit_super_preds) / len(fit_super_preds),
+        "fit_sub_novel_frac": sum(i == novel_sub_idx for i in fit_sub_preds) / len(fit_sub_preds),
         "super_novel_pred_frac": sum(i == novel_super_idx for i in super_preds) / len(super_preds),
         "sub_novel_pred_frac": sum(i == novel_sub_idx for i in sub_preds) / len(sub_preds),
         "mean_super_q_nov": float(super_probs[:, -1].mean()),
@@ -229,6 +353,10 @@ def main() -> None:
         default=None,
         help="Optional calibrator for super_cal (e.g., from coarse-bird so novel super is calibrated)",
     )
+    pred.add_argument("--sub-source-checkpoint", type=Path, default=None)
+    pred.add_argument("--sub-source-splits-dir", type=Path, default=DATA_DIR / "splits" / "main")
+    pred.add_argument("--super-source-checkpoint", type=Path, default=None)
+    pred.add_argument("--super-source-splits-dir", type=Path, default=DATA_DIR / "splits" / "coarse-bird")
     pred.add_argument("--splits-dir", type=Path, default=DATA_DIR / "splits" / "full")
     pred.add_argument("--image-root", type=Path, default=IMAGE_ROOT)
     pred.add_argument("--test-dir", type=Path, default=DATA_DIR / "test_images")
